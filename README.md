@@ -51,8 +51,8 @@ awsebDeployment credentialId: 'aws-deploy', awsRegion: 'us-east-1',
 | `keyPrefix` | none | the object is `<keyPrefix>/<applicationName>-<versionLabel>.zip` |
 | `versionLabelFormat` | `${BUILD_TAG}` | |
 | `versionDescriptionFormat` | none | |
-| `zeroDowntime` | `false` | clone, swap CNAMEs, terminate the old environment |
-| `checkHealth` | `false` | also wait for `Green`, not only `Ready` |
+| `zeroDowntime` | `false` | clone, swap CNAMEs, terminate the old environment; the clone must be `Green` |
+| `checkHealth` | `false` | also wait for `Green`, not only `Ready` (always on with `zeroDowntime`) |
 | `sleepTime`, `maxAttempts` | 90 s, 30 | how long to wait for each environment |
 | `skipEnvironmentUpdates` | `false` | only upload and create the application version |
 
@@ -87,7 +87,11 @@ Job configurations saved by 0.3.19 and by 0.3.20/0.3.21 are both read as they ar
   update Elastic Beanstalk rolled back, or an environment in `environmentName` that does not exist.
   These used to end in `SUCCESS`.
 - With `zeroDowntime`, an environment configured as `name` lives alternately as `name` and `name-2`;
-  the step finds whichever exists.
+  the step finds whichever exists. The CNAMEs are swapped only to a `Green` clone, even without
+  `checkHealth`. If a swap or a cleanup step fails, the others still run and the build fails.
+- An environment is skipped as already deployed only when it is `Ready` on the version (and `Green`,
+  with `checkHealth`), not while an update to that version is still running.
+- A blank `awsRegion` fails the build; it used to fall back to `us-east-1`.
 - AWS SDK for Java v2: every region and partition works without changes to the plugin.
 - New Pipeline step `awsebDeploy`, which returns what it deployed and can promote an existing version.
 - Needs Jenkins 2.580.3 and Java 21.

@@ -93,6 +93,17 @@ public class FakeBeanstalk implements ElasticBeanstalkClient {
         }
 
         void tick() {
+            if ("Terminated".equals(status)) {
+                return;
+            }
+
+            if ("Terminating".equals(status)) {
+                if (--describesUntilSettled <= 0) {
+                    status = "Terminated";
+                }
+                return;
+            }
+
             if ("Ready".equals(status) || ending == Ending.NEVER || --describesUntilSettled > 0) {
                 return;
             }
@@ -135,6 +146,12 @@ public class FakeBeanstalk implements ElasticBeanstalkClient {
     int describesUntilSettled = 2;
 
     boolean failTerminate;
+
+    /** Not checked against AWS: whether it refuses to terminate an environment that is still launching */
+    boolean refuseTerminateWhileLaunching;
+
+    /** Live environment whose CNAME swap fails */
+    String failSwapFrom;
 
     public Env add(String id, String name, String version) {
         Env env = new Env(id, name, version);
@@ -190,13 +207,15 @@ public class FakeBeanstalk implements ElasticBeanstalkClient {
 
         for (Env env : environments.values()) {
             if (request.hasEnvironmentIds() && !request.environmentIds().contains(env.id)
-                    || request.hasEnvironmentNames() && !request.environmentNames().contains(env.name)
-                    || "Terminated".equals(env.status)) {
+                    || request.hasEnvironmentNames() && !request.environmentNames().contains(env.name)) {
                 continue;
             }
 
             env.tick();
-            result.add(env.describe());
+
+            if (!"Terminated".equals(env.status)) {
+                result.add(env.describe());
+            }
         }
 
         return DescribeEnvironmentsResponse.builder().environments(result).build();
@@ -249,7 +268,9 @@ public class FakeBeanstalk implements ElasticBeanstalkClient {
 
     @Override
     public CreateEnvironmentResponse createEnvironment(CreateEnvironmentRequest request) {
-        if (environments.values().stream().anyMatch(e -> e.name.equals(request.environmentName()))) {
+        // Assumed: the name stays taken until the environment is fully terminated
+        if (environments.values().stream().anyMatch(e -> e.name.equals(request.environmentName())
+                && !"Terminated".equals(e.status))) {
             throw new IllegalStateException("Environment " + request.environmentName() + " already exists");
         }
 
@@ -266,6 +287,10 @@ public class FakeBeanstalk implements ElasticBeanstalkClient {
 
     @Override
     public SwapEnvironmentCnamEsResponse swapEnvironmentCNAMEs(SwapEnvironmentCnamEsRequest request) {
+        if (request.sourceEnvironmentId().equals(failSwapFrom)) {
+            throw new IllegalStateException("swap failed");
+        }
+
         calls.add("swapEnvironmentCNAMEs " + request.sourceEnvironmentId() + " " + request.destinationEnvironmentId());
 
         Env source = environments.get(request.sourceEnvironmentId());
@@ -283,8 +308,16 @@ public class FakeBeanstalk implements ElasticBeanstalkClient {
             throw new IllegalStateException("terminate failed");
         }
 
+        Env env = environments.get(request.environmentId());
+
+        if (refuseTerminateWhileLaunching && "Launching".equals(env.status)) {
+            throw new IllegalStateException("Environment " + env.name + " is launching");
+        }
+
         calls.add("terminateEnvironment " + request.environmentId());
-        environments.get(request.environmentId()).status = "Terminated";
+        // Terminating for a while, the way AWS is assumed to behave; the name is not free until then
+        env.status = "Terminating";
+        env.describesUntilSettled = describesUntilSettled;
 
         return TerminateEnvironmentResponse.builder().build();
     }

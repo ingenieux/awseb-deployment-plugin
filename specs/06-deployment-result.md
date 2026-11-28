@@ -25,6 +25,10 @@ value.
 | `ZeroDowntime` | worker tier | success | failure |
 | `ZeroDowntime` | neither `name` nor `name-2` exists, or both do | success / AWS error | failure |
 | `ZeroDowntime` | every environment already runs the version | success | success |
+| `ZeroDowntime` | the live environment is still updating to the version | success | failure |
+| `ZeroDowntime` | the clone's name is still held by an environment being terminated | AWS error | failure |
+| `ZeroDowntime` | clone `Ready` but not `Green`, without `checkHealth` | swapped in, success | rolled back, failure |
+| `ZeroDowntime.release()` | a swap, template deletion or termination fails | later steps skipped | later steps still run, failure |
 
 This changes what existing jobs report: a job that listed an environment that does not exist, or that
 timed out every time, was green and is now red. That is the point, and it goes in the release notes.
@@ -53,6 +57,21 @@ No setting restores the old behaviour.
    as suppressed.
 9. The console was HTML-escaped. See spec 04.
 
+Found by the review of the PR (#119), fixed after it:
+
+10. A failed CNAME swap stopped `release()`: the old environments that were already replaced kept
+    running, the other clones and the templates stayed, and the next deployment found both `name` and
+    `name-2`. Each step now runs whatever happened before; a clone whose swap failed is terminated and
+    its live environment kept.
+11. An environment on the version label was skipped whatever its status, so a deployment run while an
+    update to that label was still going (or about to be rolled back) reported success at once. It is
+    now skipped only when `Ready` (and `Green` with `checkHealth`; always `Green` with zero downtime).
+12. Zero downtime without `checkHealth` swapped the users over to a `Red` clone and terminated the
+    healthy environment. Zero downtime now always waits for `Green`. This changes jobs that relied on
+    it, only where they used to break production.
+13. The temporary bundle leaked when packaging failed, and a failure of the final describe (only there
+    for the result) failed a deployment that went through.
+
 Also: the wait checks first and sleeps between attempts, instead of sleeping `sleepTime` before the
 first look at a description fetched before the sleep. An environment that is already `Ready` no
 longer costs 90 seconds.
@@ -69,10 +88,14 @@ what breaks.
   `sleepTime` after the call, a deployment would be failed wrongly.
 - The `name` / `name-2` alternation is what the original code meant. It is inferred from the code that
   looked for a free name among candidates; #70, #67 and #68 were not reproduced.
+- A terminated environment is `Terminating` for a while and keeps its name until it is gone; the
+  fake models it, and the step refuses to create a clone under such a name.
+- Whether AWS refuses to terminate an environment that is still `Launching` is not known. The fake can
+  refuse (`refuseTerminateWhileLaunching`); the rollback then reports it and goes on.
 - After the CNAME swap the step sleeps `min(sleepTime, 15)` seconds and terminates the old
   environment, as before (it was a fixed 15). Whether terminating that soon always works was not
   checked.
 
 ## Verification
 
-`DeployerChainTest`, 14 tests; see spec 05. The tests were written with the fixes, not before them.
+`DeployerChainTest`, 32 tests; see spec 05. The tests were written with the fixes, not before them.

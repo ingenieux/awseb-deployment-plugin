@@ -130,14 +130,22 @@ public class DeployerChain {
 
         List<DeploymentResult.Environment> result = new ArrayList<>();
 
-        for (EnvironmentDescription environment : c.getAwseb().describeEnvironments(r -> r
-                .applicationName(c.config.getApplicationName())
-                .includeDeleted(false)
-        ).environments()) {
-            if (names.contains(environment.environmentName())
-                    && !StringUtils.startsWith(environment.statusAsString(), "Terminat")) {
-                result.add(new DeploymentResult.Environment(environment));
+        try {
+            for (EnvironmentDescription environment : c.getAwseb().describeEnvironments(r -> r
+                    .applicationName(c.config.getApplicationName())
+                    .includeDeleted(false)
+            ).environments()) {
+                if (names.contains(environment.environmentName())
+                        && !StringUtils.startsWith(environment.statusAsString(), "Terminat")) {
+                    result.add(new DeploymentResult.Environment(environment));
+                }
             }
+        } catch (Exception e) {
+            // The deployment is over and went through: failing it now would only mislead
+            c.getLogger().println(String.format(
+                    "Unable to describe the environments for the result (%s): it lists none", e.getMessage()));
+
+            return Collections.emptyList();
         }
 
         return result;
@@ -171,7 +179,8 @@ public class DeployerChain {
                 commandList.add(new DeployerCommand.UpdateApplicationVersion());
             }
 
-            if (c.config.isCheckHealth()) {
+            // Zero downtime swaps the users over to the clone: it has to be healthy, whatever checkHealth says
+            if (c.config.isCheckHealth() || c.config.isZeroDowntime()) {
                 commandList.add(new DeployerCommand.WaitForEnvironment(WaitFor.Both));
             } else {
                 commandList.add(new DeployerCommand.WaitForEnvironment(WaitFor.Status));

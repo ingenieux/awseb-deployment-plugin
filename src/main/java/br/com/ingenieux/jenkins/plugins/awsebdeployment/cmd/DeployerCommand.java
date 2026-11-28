@@ -212,8 +212,11 @@ public class DeployerCommand implements Constants {
             for (EnvironmentDescription environment : environments) {
                 missing.remove(environment.environmentName());
 
-                if (c.getVersionLabel().equals(environment.versionLabel())) {
-                    log("Environment '%s' already runs version '%s', and AWSEB won't update to the same version. Skipping it.",
+                // Only when it is done with it: an update to this version may still be running, or failing
+                if (c.getVersionLabel().equals(environment.versionLabel())
+                        && STATUS_READY.equals(environment.statusAsString())
+                        && (!c.getConfig().isCheckHealth() || GREEN_HEALTH.equals(environment.healthAsString()))) {
+                    log("Environment '%s' already runs version '%s'. Skipping it.",
                             environment.environmentName(), c.getVersionLabel());
                     continue;
                 }

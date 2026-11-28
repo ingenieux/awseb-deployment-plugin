@@ -36,7 +36,10 @@ public class BuildAndUploadArchive extends DeployerCommand {
 
     @Override
     public boolean perform() throws Exception {
-        localArchive = getLocalFileObject(c.getRootFileObject());
+        // Assigned before it is filled, so that release() deletes it even if packaging fails
+        localArchive = Files.createTempFile("awseb-", ".zip").toFile();
+
+        fill(localArchive, c.getRootFileObject());
 
         log("Using archive '%s'", localArchive.getAbsolutePath());
 
@@ -71,9 +74,7 @@ public class BuildAndUploadArchive extends DeployerCommand {
         }
     }
 
-    private File getLocalFileObject(FilePath rootFileObject) throws Exception {
-        File resultFile = Files.createTempFile("awseb-", ".zip").toFile();
-
+    private void fill(File resultFile, FilePath rootFileObject) throws Exception {
         if (!rootFileObject.isDirectory()) {
             log("Root File Object is a file. We assume its a zip file, which is okay.");
 
@@ -91,7 +92,5 @@ public class BuildAndUploadArchive extends DeployerCommand {
                                 c.getConfig().getExcludes()));
             }
         }
-
-        return resultFile;
     }
 }

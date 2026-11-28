@@ -27,10 +27,10 @@ Status: done in the working tree. Not run against a real AWS account.
 
 ## Verification
 
-`mvn clean verify` on JDK 21 / Maven 3.9.16: 64 tests. `DeployerChainTest` (24 tests) drives the chain
+`mvn clean verify` on JDK 21 / Maven 3.9.16: 72 tests. `DeployerChainTest` (32 tests) drives the chain
 against `FakeBeanstalk` and a stub `S3Client`: plain update, default bucket, skip environment updates,
 timeout, rollback, missing environment, several environments, and zero downtime (success, alternate
-name, several environments, rollback, worker tier, failing cleanup).
+name, several environments, rollback, worker tier, failing cleanup, failed swap, unhealthy clone, name still terminating).
 
 ## Left open
 

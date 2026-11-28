@@ -423,6 +423,125 @@ class DeployerChainTest {
         assertEquals("Red", awseb.environments.get("e-1").health);
     }
 
+    /** Same label is not enough to skip: the update to it may still be running */
+    @Test
+    void environmentStillUpdatingToTheVersionIsWaitedFor() throws Exception {
+        FakeBeanstalk.Env env = awseb.add("e-1", "my-env", "v1");
+        env.start("Updating", "v2", 3);
+        env.ending = FakeBeanstalk.Ending.OK;
+
+        assertFalse(deploy(config().build()));
+
+        assertEquals(1, count("updateEnvironment"));
+        assertEquals("Ready", env.status);
+    }
+
+    /** ... and with checkHealth, a Red environment on the version is deployed again */
+    @Test
+    void unhealthyEnvironmentOnTheVersionIsDeployedAgainWithCheckHealth() throws Exception {
+        awseb.add("e-1", "my-env", "v2").health = "Red";
+
+        assertFalse(deploy(config().checkHealth(true).build()));
+
+        assertEquals(1, count("updateEnvironment"));
+        assertEquals("Green", awseb.environments.get("e-1").health);
+    }
+
+    @Test
+    void zeroDowntimeRefusesALiveEnvironmentStillUpdatingToTheVersion() {
+        awseb.add("e-1", "my-env", "v1").start("Updating", "v2", 3);
+
+        AbortException failure = assertThrows(AbortException.class, () -> deploy(config().zeroDowntime(true).build()));
+
+        assertTrue(failure.getMessage().contains("is 'Updating' on version 'v2'"), failure.getMessage());
+        assertEquals(0, count("createEnvironment"));
+    }
+
+    @Test
+    void zeroDowntimeSkipsAHealthyLiveEnvironmentOnTheVersion() throws Exception {
+        awseb.add("e-1", "my-env", "v2");
+
+        assertTrue(deploy(config().zeroDowntime(true).build()));
+
+        assertEquals(0, count("createEnvironment"));
+    }
+
+    /** The users are swapped over to the clone: Red must not be swapped in, even without checkHealth */
+    @Test
+    void zeroDowntimeNeverSwapsToAnUnhealthyClone() {
+        awseb.add("e-1", "my-env", "v1");
+        awseb.ending = FakeBeanstalk.Ending.UNHEALTHY;
+
+        AbortException failure = assertThrows(AbortException.class,
+                () -> deploy(config().zeroDowntime(true).checkHealth(false).build()));
+
+        assertTrue(failure.getMessage().contains("timed-out"), failure.getMessage());
+        assertEquals(0, count("swapEnvironmentCNAMEs"));
+        assertTrue(awseb.calls.contains("terminateEnvironment e-clone1"), awseb.calls.toString());
+        assertEquals("Ready", awseb.environments.get("e-1").status);
+    }
+
+    /**
+     * One swap failing: the environment it was for stays live and its clone goes, the others are
+     * replaced, and the next deployment does not find both names in use.
+     */
+    @Test
+    void zeroDowntimeFailedSwapLeavesNothingBehind() throws Exception {
+        awseb.add("e-1", "env-a", "v1");
+        awseb.add("e-2", "env-b", "v1");
+        awseb.failSwapFrom = "e-2";
+
+        Exception failure = assertThrows(IllegalStateException.class,
+                () -> deploy(config().environmentName("env-a,env-b").zeroDowntime(true).build()));
+
+        assertEquals("swap failed", failure.getMessage());
+        assertTrue(awseb.calls.contains("swapEnvironmentCNAMEs e-1 e-clone2"), awseb.calls.toString());
+        assertTrue(awseb.calls.contains("terminateEnvironment e-1"), awseb.calls.toString());
+        assertTrue(awseb.calls.contains("terminateEnvironment e-clone3"), awseb.calls.toString());
+        assertFalse(awseb.calls.contains("terminateEnvironment e-2"), awseb.calls.toString());
+        assertEquals(2, count("deleteConfigurationTemplate"));
+        assertEquals("Ready", awseb.environments.get("e-2").status);
+
+        // Later, once AWS is done terminating the clone that did not take over
+        awseb.environments.get("e-clone3").status = "Terminated";
+        awseb.failSwapFrom = null;
+        log.reset();
+
+        assertFalse(deploy(config().environmentName("env-a,env-b").zeroDowntime(true).build()));
+
+        assertTrue(log().contains("Environment 'env-a-2' already runs version 'v2'"), log());
+        assertTrue(awseb.calls.contains("swapEnvironmentCNAMEs e-2 e-clone4"), awseb.calls.toString());
+    }
+
+    /** The clone a previous deployment terminated still holds the name for a while */
+    @Test
+    void zeroDowntimeWaitsForTheOldNameToBeFree() {
+        awseb.add("e-1", "my-env-2", "v1");
+        FakeBeanstalk.Env old = awseb.add("e-0", "my-env", "v0");
+        old.status = "Terminating";
+        old.describesUntilSettled = 100;
+
+        AbortException failure = assertThrows(AbortException.class, () -> deploy(config().zeroDowntime(true).build()));
+
+        assertTrue(failure.getMessage().contains("'my-env' is still terminating"), failure.getMessage());
+        assertEquals(0, count("createConfigurationTemplate"));
+    }
+
+    /** A rollback that cannot terminate the clone still deletes the template, and says what is left */
+    @Test
+    void zeroDowntimeRollbackGoesOnWhenTheCloneCannotBeTerminated() {
+        awseb.add("e-1", "my-env", "v1");
+        awseb.ending = FakeBeanstalk.Ending.NEVER;
+        awseb.refuseTerminateWhileLaunching = true;
+
+        AbortException failure = assertThrows(AbortException.class, () -> deploy(config().zeroDowntime(true).build()));
+
+        assertTrue(failure.getMessage().contains("timed-out"), failure.getMessage());
+        assertEquals("Environment my-env-2 is launching", failure.getSuppressed()[0].getMessage());
+        assertTrue(awseb.calls.contains("deleteConfigurationTemplate tmp-e-1-v2"), awseb.calls.toString());
+        assertTrue(log().contains("terminate it by hand"), log());
+    }
+
     /** A failing cleanup must not hide why the deployment failed */
     @Test
     void cleanupFailureDoesNotReplaceTheOriginalOne() {

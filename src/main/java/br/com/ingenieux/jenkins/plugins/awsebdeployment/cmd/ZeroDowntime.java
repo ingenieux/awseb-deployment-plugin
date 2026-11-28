@@ -21,9 +21,11 @@ import org.apache.commons.lang3.StringUtils;
 import software.amazon.awssdk.services.elasticbeanstalk.model.EnvironmentDescription;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -46,13 +48,16 @@ public class ZeroDowntime extends DeployerCommand {
     @Override
     public boolean perform() throws Exception {
         Map<String, EnvironmentDescription> byName = new LinkedHashMap<>();
+        Set<String> terminating = new HashSet<>();
 
         for (EnvironmentDescription environment : c.getAwseb().describeEnvironments(r -> r
                 .applicationName(c.config.getApplicationName())
                 .includeDeleted(false)
         ).environments()) {
             // A previous deployment may still be terminating the environment it replaced
-            if (!StringUtils.startsWith(environment.statusAsString(), "Terminat")) {
+            if (StringUtils.startsWith(environment.statusAsString(), "Terminat")) {
+                terminating.add(environment.environmentName());
+            } else {
                 byName.put(environment.environmentName(), environment);
             }
         }
@@ -77,6 +82,7 @@ public class ZeroDowntime extends DeployerCommand {
             }
 
             EnvironmentDescription live = null != named ? named : alternate;
+            String cloneName = null != named ? alternateName : name;
 
             if (null != live.tier() && WORKER_ENVIRONMENT_TYPE.equals(live.tier().name())) {
                 throw new AbortException(String.format("Zero Downtime isn't valid for Worker Environments ('%s')",
@@ -84,11 +90,24 @@ public class ZeroDowntime extends DeployerCommand {
             }
 
             if (c.getVersionLabel().equals(live.versionLabel())) {
-                log("Environment '%s' already runs version '%s'. Skipping it.", live.environmentName(), c.getVersionLabel());
-                continue;
+                if (STATUS_READY.equals(live.statusAsString()) && GREEN_HEALTH.equals(live.healthAsString())) {
+                    log("Environment '%s' already runs version '%s'. Skipping it.", live.environmentName(), c.getVersionLabel());
+                    continue;
+                }
+
+                if (!STATUS_READY.equals(live.statusAsString())) {
+                    throw new AbortException(String.format(
+                            "Environment '%s' is '%s' on version '%s': deploy again once it is 'Ready'",
+                            live.environmentName(), live.statusAsString(), c.getVersionLabel()));
+                }
             }
 
-            plan.put(live, null != named ? alternateName : name);
+            if (terminating.contains(cloneName)) {
+                throw new AbortException(String.format(
+                        "Environment '%s' is still terminating: deploy again once it is gone", cloneName));
+            }
+
+            plan.put(live, cloneName);
         }
 
         if (plan.isEmpty()) {
@@ -133,39 +152,79 @@ public class ZeroDowntime extends DeployerCommand {
         return false;
     }
 
+    /**
+     * Every step runs even when an earlier one failed, so that a failure leaves as little behind as
+     * possible; the first failure is thrown at the end, the others attached to it.
+     */
     @Override
     public void release() throws Exception {
-        if (c.isSuccessfulP()) {
-            for (Map.Entry<String, String> clone : clones.entrySet()) {
-                log("Swapping CNAMEs from environment %s to %s", clone.getKey(), clone.getValue());
+        List<Exception> failures = new ArrayList<>();
 
+        // Clones that did not take over: the failed deployment, or a swap that did not go through
+        List<String> rollbacks = new ArrayList<>();
+        // Live environments whose clone took over
+        List<String> replaced = new ArrayList<>();
+
+        for (Map.Entry<String, String> clone : clones.entrySet()) {
+            if (!c.isSuccessfulP()) {
+                rollbacks.add(clone.getValue());
+                continue;
+            }
+
+            log("Swapping CNAMEs from environment %s to %s", clone.getKey(), clone.getValue());
+
+            try {
                 c.getAwseb().swapEnvironmentCNAMEs(r -> r
                         .sourceEnvironmentId(clone.getKey())
                         .destinationEnvironmentId(clone.getValue()));
-            }
 
+                replaced.add(clone.getKey());
+            } catch (Exception e) {
+                log("Unable to swap CNAMEs from %s to %s (%s): %s stays live", clone.getKey(), clone.getValue(),
+                        e.getMessage(), clone.getKey());
+
+                failures.add(e);
+                rollbacks.add(clone.getValue());
+            }
+        }
+
+        if (!replaced.isEmpty()) {
             // So the CNAMEs will swap
             Thread.sleep(TimeUnit.SECONDS.toMillis(Math.min(getSleepSeconds(), SLEEP_TIME / 6)));
-        } else {
-            for (String cloneId : clones.values()) {
-                log("Rolling back on candidate environmentId '%s'", cloneId);
+        }
 
-                terminateEnvironment(cloneId);
-            }
+        for (String cloneId : rollbacks) {
+            log("Rolling back on candidate environmentId '%s'", cloneId);
+
+            terminateEnvironment(cloneId, failures);
         }
 
         for (String templateName : templateNames) {
             log("Excluding template name '%s'", templateName);
 
-            c.getAwseb().deleteConfigurationTemplate(r -> r
-                    .applicationName(c.config.getApplicationName())
-                    .templateName(templateName));
+            try {
+                c.getAwseb().deleteConfigurationTemplate(r -> r
+                        .applicationName(c.config.getApplicationName())
+                        .templateName(templateName));
+            } catch (Exception e) {
+                log("Unable to delete configuration template '%s' (%s)", templateName, e.getMessage());
+
+                failures.add(e);
+            }
         }
 
-        if (c.isSuccessfulP()) {
-            for (String liveId : clones.keySet()) {
-                terminateEnvironment(liveId);
+        for (String liveId : replaced) {
+            terminateEnvironment(liveId, failures);
+        }
+
+        if (!failures.isEmpty()) {
+            Exception first = failures.get(0);
+
+            for (Exception other : failures.subList(1, failures.size())) {
+                first.addSuppressed(other);
             }
+
+            throw first;
         }
     }
 
@@ -176,15 +235,22 @@ public class ZeroDowntime extends DeployerCommand {
         return StringUtils.left(name, MAX_ENVIRONMENT_NAME_LENGTH - SUFFIX.length()) + SUFFIX;
     }
 
-    private void terminateEnvironment(String environmentId) {
-        if (c.getAwseb().describeEnvironments(r -> r.environmentIds(environmentId).includeDeleted(false))
-                .environments().isEmpty()) {
-            log("Environment environmentId '%s' was already finished.", environmentId);
-            return;
+    private void terminateEnvironment(String environmentId, List<Exception> failures) {
+        try {
+            if (c.getAwseb().describeEnvironments(r -> r.environmentIds(environmentId).includeDeleted(false))
+                    .environments().isEmpty()) {
+                log("Environment environmentId '%s' was already finished.", environmentId);
+                return;
+            }
+
+            log("Terminating environment %s", environmentId);
+
+            c.getAwseb().terminateEnvironment(r -> r.environmentId(environmentId));
+        } catch (Exception e) {
+            log("Unable to terminate environment %s (%s): terminate it by hand, or the next deployment will find"
+                    + " both names in use", environmentId, e.getMessage());
+
+            failures.add(e);
         }
-
-        log("Terminating environment %s", environmentId);
-
-        c.getAwseb().terminateEnvironment(r -> r.environmentId(environmentId));
     }
 }

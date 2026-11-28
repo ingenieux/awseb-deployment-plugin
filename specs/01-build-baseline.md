@@ -38,7 +38,7 @@ would still have compiled at step 3 was not checked.
 
 ## Verification
 
-`mvn clean verify` on JDK 21 / Maven 3.9.16: 64 tests (6 injected by the parent POM, 58 in
+`mvn clean verify` on JDK 21 / Maven 3.9.16: 72 tests (6 injected by the parent POM, 66 in
 `src/test`), SpotBugs and enforcer clean. `.github/workflows/build.yml` runs the same command.
 
 ## Other bumps
