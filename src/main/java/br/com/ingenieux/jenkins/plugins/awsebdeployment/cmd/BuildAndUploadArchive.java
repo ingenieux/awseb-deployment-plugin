@@ -17,78 +17,79 @@
 package br.com.ingenieux.jenkins.plugins.awsebdeployment.cmd;
 
 import br.com.ingenieux.jenkins.plugins.awsebdeployment.Utils;
-import com.amazonaws.services.elasticbeanstalk.model.CreateStorageLocationResult;
-import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import hudson.FilePath;
 import hudson.util.DirScanner;
 import org.apache.commons.io.FileUtils;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
 import java.io.File;
-import java.io.FileOutputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
 
-import static org.apache.commons.lang.StringUtils.isBlank;
+import static org.apache.commons.lang3.StringUtils.isBlank;
 
 /**
  * Builds and Uploads the Zip Archive
  */
-@SuppressFBWarnings({"EQ_DOESNT_OVERRIDE_EQUALS", "OBL_UNSATISFIED_OBLIGATION"})
 public class BuildAndUploadArchive extends DeployerCommand {
     private File localArchive = null;
 
     @Override
     public boolean perform() throws Exception {
-        localArchive = getLocalFileObject(getRootFileObject());
+        localArchive = getLocalFileObject(c.getRootFileObject());
 
-      log("Using archive '%s'", localArchive.getAbsolutePath());
+        log("Using archive '%s'", localArchive.getAbsolutePath());
 
         if (isBlank(c.config.getBucketName())) {
             log("bucketName not set. Calling createStorageLocation");
 
-            final CreateStorageLocationResult storageLocation = getAwseb().createStorageLocation();
+            c.config.setBucketName(c.getAwseb().createStorageLocation().s3Bucket());
 
-            log("Using s3 Bucket '%s'", storageLocation.getS3Bucket());
-
-            c.config.setBucketName(storageLocation.getS3Bucket());
+            log("Using s3 Bucket '%s'", c.config.getBucketName());
         }
 
-        setObjectKey(Utils.formatPath("%s/%s-%s.zip", c.config.getKeyPrefix(), c.config.getApplicationName(),
-                getVersionLabel()));
+        c.setObjectKey(Utils.formatPath("%s/%s-%s.zip", c.config.getKeyPrefix(), c.config.getApplicationName(),
+                c.getVersionLabel()));
 
-        setS3ObjectPath("s3://" + Utils.formatPath("%s/%s", c.config.getBucketName(), getObjectKey()));
+        c.setS3ObjectPath("s3://" + Utils.formatPath("%s/%s", c.config.getBucketName(), c.getObjectKey()));
 
-        log("Uploading file %s as %s", localArchive.getName(), getS3ObjectPath());
+        log("Uploading file %s as %s", localArchive.getName(), c.getS3ObjectPath());
 
-        getS3().putObject(c.config.getBucketName(), getObjectKey(), localArchive);
+        c.getS3().putObject(
+                PutObjectRequest.builder().bucket(c.config.getBucketName()).key(c.getObjectKey()).build(),
+                localArchive.toPath());
 
         return false;
     }
 
     @Override
-    public boolean release() {
+    public void release() {
         if (null != localArchive && localArchive.exists()) {
             log("Cleaning up temporary file %s", localArchive.getAbsolutePath());
 
             FileUtils.deleteQuietly(localArchive);
         }
-
-        return false;
     }
 
     private File getLocalFileObject(FilePath rootFileObject) throws Exception {
-        File resultFile = File.createTempFile("awseb-", ".zip");
+        File resultFile = Files.createTempFile("awseb-", ".zip").toFile();
 
         if (!rootFileObject.isDirectory()) {
             log("Root File Object is a file. We assume its a zip file, which is okay.");
 
-            rootFileObject.copyTo(new FileOutputStream(resultFile));
+            try (OutputStream os = Files.newOutputStream(resultFile.toPath())) {
+                rootFileObject.copyTo(os);
+            }
         } else {
             log("Zipping contents of Root File Object (%s) into tmp file %s (includes=%s, excludes=%s)",
                     rootFileObject.getName(), resultFile.getName(),
-                    getConfig().getIncludes(), getConfig().getExcludes());
+                    c.getConfig().getIncludes(), c.getConfig().getExcludes());
 
-            rootFileObject.zip(new FileOutputStream(resultFile),
-                    new DirScanner.Glob(getConfig().getIncludes(),
-                            getConfig().getExcludes()));
+            try (OutputStream os = Files.newOutputStream(resultFile.toPath())) {
+                rootFileObject.zip(os,
+                        new DirScanner.Glob(c.getConfig().getIncludes(),
+                                c.getConfig().getExcludes()));
+            }
         }
 
         return resultFile;

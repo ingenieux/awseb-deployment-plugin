@@ -19,73 +19,130 @@
 
 package br.com.ingenieux.jenkins.plugins.awsebdeployment;
 
-import com.amazonaws.services.elasticbeanstalk.AWSElasticBeanstalk;
-import com.amazonaws.services.elasticbeanstalk.AWSElasticBeanstalkClient;
-import com.amazonaws.services.elasticbeanstalk.model.ApplicationDescription;
-import com.amazonaws.services.elasticbeanstalk.model.DescribeEnvironmentsRequest;
-import com.amazonaws.services.elasticbeanstalk.model.DescribeEnvironmentsResult;
-import com.amazonaws.services.s3.AmazonS3Client;
 import com.cloudbees.jenkins.plugins.awscredentials.AmazonWebServicesCredentials;
-import com.cloudbees.plugins.credentials.CredentialsNameProvider;
-import com.cloudbees.plugins.credentials.CredentialsProvider;
-import com.cloudbees.plugins.credentials.common.AbstractIdCredentialsListBoxModel;
-import com.cloudbees.plugins.credentials.domains.DomainRequirement;
-import com.google.common.base.Function;
-import com.google.common.collect.Lists;
+import com.cloudbees.plugins.credentials.common.StandardListBoxModel;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import hudson.Extension;
 import hudson.FilePath;
 import hudson.Launcher;
 import hudson.Util;
-import hudson.model.*;
+import hudson.model.AbstractProject;
+import hudson.model.Item;
+import hudson.model.Run;
+import hudson.model.TaskListener;
 import hudson.security.ACL;
 import hudson.tasks.BuildStepDescriptor;
 import hudson.tasks.BuildStepMonitor;
 import hudson.tasks.Builder;
 import hudson.util.FormValidation;
+import hudson.util.ListBoxModel;
+import jenkins.model.Jenkins;
 import jenkins.tasks.SimpleBuildStep;
-import lombok.Getter;
-import org.apache.commons.lang.StringUtils;
+import org.jenkinsci.Symbol;
 import org.kohsuke.stapler.AncestorInPath;
 import org.kohsuke.stapler.DataBoundConstructor;
 import org.kohsuke.stapler.DataBoundSetter;
 import org.kohsuke.stapler.QueryParameter;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import org.kohsuke.stapler.verb.POST;
+import software.amazon.awssdk.services.elasticbeanstalk.ElasticBeanstalkClient;
+import software.amazon.awssdk.services.elasticbeanstalk.model.ApplicationDescription;
+import software.amazon.awssdk.services.elasticbeanstalk.model.EnvironmentDescription;
+import software.amazon.awssdk.services.s3.S3Client;
 
-import javax.annotation.Nonnull;
 import java.io.IOException;
-import java.io.PrintWriter;
-import java.io.StringWriter;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
+import java.util.stream.Collectors;
 
-import static java.lang.String.format;
-import static org.apache.commons.lang.StringUtils.defaultIfBlank;
+import static org.apache.commons.lang3.StringUtils.defaultIfBlank;
 
 /**
  * AWS Elastic Beanstalk Deployment
  */
-@SuppressWarnings({"unchecked", "deprecation"})
 public class AWSEBDeploymentBuilder extends Builder implements SimpleBuildStep {
-    private static final Logger LOGGER = LoggerFactory.getLogger(AWSEBDeploymentBuilder.class);
-
-    @Getter
+    /**
+     * Persisted as a nested &lt;config&gt; element since 0.3.20
+     */
     private AWSEBDeploymentConfig config;
 
-    @Override
-    public boolean perform(AbstractBuild<?, ?> build, Launcher launcher, BuildListener listener) throws InterruptedException, IOException {
-        return super.perform(build, launcher, listener);
-    }
+    /*
+     * Up to 0.3.19 the settings were persisted as direct children of the builder element. They are only
+     * read here (transient: XStream reads but never writes them) and moved into config by readResolve().
+     */
+    @Deprecated
+    private transient String credentialId;
+    @Deprecated
+    private transient String awsRegion;
+    @Deprecated
+    private transient String applicationName;
+    @Deprecated
+    private transient String environmentName;
+    @Deprecated
+    private transient String bucketName;
+    @Deprecated
+    private transient String keyPrefix;
+    @Deprecated
+    private transient String versionLabelFormat;
+    @Deprecated
+    private transient String versionDescriptionFormat;
+    @Deprecated
+    private transient String rootObject;
+    @Deprecated
+    private transient String includes;
+    @Deprecated
+    private transient String excludes;
+    @Deprecated
+    private transient boolean zeroDowntime;
+    @Deprecated
+    private transient Integer sleepTime;
+    @Deprecated
+    private transient boolean checkHealth;
+    @Deprecated
+    private transient Integer maxAttempts;
 
     @DataBoundConstructor
+    public AWSEBDeploymentBuilder() {
+        this(null);
+    }
+
     public AWSEBDeploymentBuilder(AWSEBDeploymentConfig config) {
         if (null == config) {
             config = new AWSEBDeploymentConfig();
         }
 
         this.config = config;
+    }
+
+    /**
+     * Migrates job configurations saved by 0.3.19 and older
+     */
+    public AWSEBDeploymentConfig getConfig() {
+        return config;
+    }
+
+    protected Object readResolve() {
+        if (null == config) {
+            // FIELDLIST CHECK
+            config = AWSEBDeploymentConfig.builder()
+                    .credentialId(credentialId)
+                    .awsRegion(awsRegion)
+                    .applicationName(applicationName)
+                    .environmentName(environmentName)
+                    .bucketName(bucketName)
+                    .keyPrefix(keyPrefix)
+                    .versionLabelFormat(versionLabelFormat)
+                    .versionDescriptionFormat(versionDescriptionFormat)
+                    .rootObject(rootObject)
+                    .includes(includes)
+                    .excludes(excludes)
+                    .zeroDowntime(zeroDowntime)
+                    .sleepTime(sleepTime)
+                    .checkHealth(checkHealth)
+                    .maxAttempts(maxAttempts)
+                    .build();
+        }
+
+        return this;
     }
 
     /*
@@ -237,10 +294,13 @@ public class AWSEBDeploymentBuilder extends Builder implements SimpleBuildStep {
     }
 
     @Override
-    public void perform(@Nonnull Run<?, ?> build, @Nonnull FilePath ws, @Nonnull Launcher launcher,
-                        @Nonnull TaskListener listener) throws IOException {
+    public void perform(@NonNull Run<?, ?> build, @NonNull FilePath ws, @NonNull Launcher launcher,
+                        @NonNull TaskListener listener) throws InterruptedException, IOException {
         try {
-            new DeployerRunner(build, ws, launcher, listener, this).perform();
+            new DeployerRunner(build, ws, launcher, listener, config, null).perform();
+        } catch (InterruptedException | IOException exc) {
+            // AbortException included: an expected failure, reported without a stack trace
+            throw exc;
         } catch (Exception exc) {
             throw new IOException("Deployment Failure", exc);
         }
@@ -253,55 +313,73 @@ public class AWSEBDeploymentBuilder extends Builder implements SimpleBuildStep {
     // Overridden for better type safety.
     // If your plugin doesn't really define any property on Descriptor,
     // you don't have to do this.
-    @SuppressWarnings("rawtypes")
     @Override
     public DescriptorImpl getDescriptor() {
         return (DescriptorImpl) super.getDescriptor();
     }
 
     @Extension
+    @Symbol("awsebDeployment")
     public static final class DescriptorImpl extends BuildStepDescriptor<Builder> {
-        public DescriptorImpl() {
-            load();
-        }
-
+        @SuppressWarnings("rawtypes")
+        @Override
         public boolean isApplicable(Class<? extends AbstractProject> aClass) {
             return true;
         }
 
+        @NonNull
+        @Override
         public String getDisplayName() {
             return "AWS Elastic Beanstalk";
         }
 
-        public AbstractIdCredentialsListBoxModel<?, ?> doFillCredentialIdItems(
-                @AncestorInPath Item owner) {
-            if (owner == null || !owner.hasPermission(Item.CONFIGURE)) {
-                return new AWSCredentialsListBoxModel();
+        public ListBoxModel doFillCredentialIdItems(@AncestorInPath Item owner,
+                                                    @QueryParameter String credentialId) {
+            return credentialItems(owner, credentialId);
+        }
+
+        static ListBoxModel credentialItems(Item owner, String credentialId) {
+            StandardListBoxModel result = new StandardListBoxModel();
+
+            if (owner == null ? !Jenkins.get().hasPermission(Jenkins.ADMINISTER)
+                    : !owner.hasPermission(Item.EXTENDED_READ) && !owner.hasPermission(Item.CONFIGURE)) {
+                return result.includeCurrentValue(credentialId);
             }
 
-            List<AmazonWebServicesCredentials>
-                    creds =
-                    CredentialsProvider
-                            .lookupCredentials(AmazonWebServicesCredentials.class, owner, ACL.SYSTEM,
-                                    Collections.<DomainRequirement>emptyList());
+            return result
+                    .includeEmptyValue()
+                    .includeAs(ACL.SYSTEM2, owner, AmazonWebServicesCredentials.class)
+                    .includeCurrentValue(credentialId);
+        }
 
-            return new AWSCredentialsListBoxModel()
-                    .withEmptySelection()
-                    .withAll(creds);
+        /**
+         * The validation buttons call AWS with the selected credentials: only job configurers may use them
+         */
+        static void checkConfigurePermission(Item item) {
+            if (item == null) {
+                Jenkins.get().checkPermission(Jenkins.ADMINISTER);
+            } else {
+                item.checkPermission(Item.CONFIGURE);
+            }
         }
 
         public FormValidation doCheckAwsRegion(@QueryParameter String value) {
+            value = Util.fixNull(value);
+
             if (value.contains("$")) {
                 return FormValidation.warning("Validation skipped due to parameter usage ('$')");
             }
 
-            if (!value.matches("^\\p{Alpha}{2}-(?:gov-)?\\p{Alpha}{4,}-\\d$")) {
+            // us-east-1, us-gov-west-1, us-isob-east-1...
+            if (!value.matches("^[a-z]{2}(-[a-z]+)+-\\d+$")) {
                 return FormValidation.error("Doesn't look like a region, like {place}-{cardinal}-{number}");
             }
             return FormValidation.ok();
         }
 
         public FormValidation doCheckApplicationName(@QueryParameter String value) {
+            value = Util.fixNull(value);
+
             if (value.contains("$")) {
                 return FormValidation.warning("Validation skipped due to parameter usage ('$')");
             }
@@ -317,6 +395,8 @@ public class AWSEBDeploymentBuilder extends Builder implements SimpleBuildStep {
             if (skipEnvironmentUpdates) {
                 return FormValidation.ok("Environment Updates Skipped");
             }
+
+            value = Util.fixNull(value);
 
             if (value.contains("$")) {
                 return FormValidation.warning("Validation skipped due to parameter usage ('$')");
@@ -337,73 +417,51 @@ public class AWSEBDeploymentBuilder extends Builder implements SimpleBuildStep {
             return FormValidation.ok();
         }
 
+        @POST
         public FormValidation doValidateCredentials(
+                @AncestorInPath Item item,
                 @QueryParameter("credentialId") final String credentialId,
                 @QueryParameter final String awsRegion) {
+            checkConfigurePermission(item);
+
             for (String value : Arrays.asList(credentialId, awsRegion)) {
-                if (value.contains("$")) {
+                if (Util.fixNull(value).contains("$")) {
                     return FormValidation.warning("Validation skipped due to parameter usage ('$')");
                 }
             }
 
-            StringWriter stringWriter = new StringWriter();
-            PrintWriter w = new PrintWriter(stringWriter, true);
-
             try {
-                w.printf("<ul>%n");
+                AWSClientFactory factory = AWSClientFactory.getClientFactory(credentialId, awsRegion, item);
 
-                w.printf("<li>Building Client (credentialId: '%s', region: '%s')</li>%n", Util.escape(credentialId),
-                        Util.escape(awsRegion));
-
-                AWSClientFactory factory = AWSClientFactory.getClientFactory(credentialId, awsRegion);
-
-                AmazonS3Client amazonS3 = factory.getService(AmazonS3Client.class);
-
-                String s3Endpoint = factory.getEndpointFor(amazonS3);
-
-                w.printf("<li>Testing Amazon S3 Service (endpoint: %s)</li>%n", Util.escape(s3Endpoint));
-
-                w.printf("<li>Buckets Found: %d</li>%n", amazonS3.listBuckets().size());
-
-                AWSElasticBeanstalkClient
-                        awsElasticBeanstalk =
-                        factory.getService(AWSElasticBeanstalkClient.class);
-
-                String
-                        awsEBEndpoint =
-                        factory.getEndpointFor(awsElasticBeanstalk);
-
-                w.printf("<li>Testing AWS Elastic Beanstalk Service (endpoint: %s)</li>%n",
-                        Util.escape(awsEBEndpoint));
-
-                List<String>
-                        applicationList =
-                        Lists.transform(awsElasticBeanstalk.describeApplications().getApplications(),
-                                new Function<ApplicationDescription, String>() {
-                                    @Override
-                                    public String apply(ApplicationDescription input) {
-                                        return input.getApplicationName();
-                                    }
-                                });
-
-                w.printf("<li>Applications Found: %d (%s)</li>%n", applicationList.size(),
-                        Util.escape(StringUtils.join(applicationList, ", ")));
-
-                w.printf("</ul>%n");
-
-                return FormValidation.okWithMarkup(stringWriter.toString());
+                try (S3Client s3 = factory.s3(); ElasticBeanstalkClient awseb = factory.elasticBeanstalk()) {
+                    return describeAccount(s3, awseb);
+                }
             } catch (Exception exc) {
                 return FormValidation.error(exc, "Failure");
             }
         }
 
-        public FormValidation doValidateCoordinates(@QueryParameter("credentialId") String credentialId,
+        static FormValidation describeAccount(S3Client s3, ElasticBeanstalkClient awseb) {
+            int buckets = s3.listBuckets().buckets().size();
+
+            List<String> applications = awseb.describeApplications().applications().stream()
+                    .map(ApplicationDescription::applicationName)
+                    .collect(Collectors.toList());
+
+            // Plain text: Jenkins escapes it and turns the line breaks into <br>
+            return FormValidation.ok("Amazon S3: %d buckets found\nAWS Elastic Beanstalk: %d applications found (%s)",
+                    buckets, applications.size(), String.join(", ", applications));
+        }
+
+        @POST
+        public FormValidation doValidateCoordinates(@AncestorInPath Item item,
+                                                    @QueryParameter("credentialId") String credentialId,
                                                     @QueryParameter("awsRegion") String awsRegion,
                                                     @QueryParameter("applicationName") String applicationName,
                                                     @QueryParameter("environmentName") String environmentName,
-                                                    @QueryParameter("skipEnvironmentUpdates") boolean skipEnvironmentUpdates
-        )
-                throws Exception {
+                                                    @QueryParameter("skipEnvironmentUpdates") boolean skipEnvironmentUpdates) {
+            checkConfigurePermission(item);
+
             if (skipEnvironmentUpdates) {
                 return FormValidation.ok("Skipping Environment Updates");
             }
@@ -411,48 +469,40 @@ public class AWSEBDeploymentBuilder extends Builder implements SimpleBuildStep {
 
             for (String value : Arrays
                     .asList(credentialId, awsRegion, applicationName, environmentName)) {
-                if (value.contains("$")) {
+                if (Util.fixNull(value).contains("$")) {
                     return FormValidation.warning("Validation skipped due to parameter usage ('$')");
                 }
             }
 
-            List<String> environmentNames = Lists.newArrayList(environmentName.replaceAll("\\s", "").split(","));
-
-            AWSClientFactory clientFactory = AWSClientFactory.getClientFactory(credentialId, awsRegion);
-
-            AWSElasticBeanstalk
-                    awsElasticBeanstalk =
-                    clientFactory.getService(AWSElasticBeanstalkClient.class);
-
-            DescribeEnvironmentsResult
-                    describeEnvironmentsResult =
-                    awsElasticBeanstalk.describeEnvironments(
-                            new DescribeEnvironmentsRequest().withApplicationName(applicationName)
-                                    .withIncludeDeleted(false)
-                                    .withEnvironmentNames(environmentNames));
-
-            // Validate multiple environments & display IDs
-            if (describeEnvironmentsResult.getEnvironments().size() > 1) {
-                List<String> environmentIds = Lists.newArrayList();
-                Integer size = describeEnvironmentsResult.getEnvironments().size();
-                for (Integer i = 0; i < size; i++) {
-                    environmentIds.add(describeEnvironmentsResult.getEnvironments().get(i).getEnvironmentId());
-                }
-
-                return FormValidation.ok("Multiple environments found (environmentIDs: %s)", StringUtils.join(environmentIds, ", "));
+            try (ElasticBeanstalkClient awseb =
+                         AWSClientFactory.getClientFactory(credentialId, awsRegion, item).elasticBeanstalk()) {
+                return findEnvironments(awseb, applicationName, environmentName);
+            } catch (Exception exc) {
+                return FormValidation.error(exc, "Failure");
             }
-
-            // Validate single environment & display ID
-            if (describeEnvironmentsResult.getEnvironments().size() == 1) {
-                String
-                        environmentId =
-                        describeEnvironmentsResult.getEnvironments().get(0).getEnvironmentId();
-                return FormValidation.ok("Environment found (environmentId: %s)", environmentId);
-            }
-
-            return FormValidation.error("Environment not found");
         }
 
+        static FormValidation findEnvironments(ElasticBeanstalkClient awseb, String applicationName,
+                                               String environmentName) {
+            List<String> environmentNames = Arrays.asList(Util.fixNull(environmentName).replaceAll("\\s", "").split(","));
+
+            List<String> environmentIds = awseb.describeEnvironments(r -> r
+                            .applicationName(applicationName)
+                            .includeDeleted(false)
+                            .environmentNames(environmentNames))
+                    .environments().stream()
+                    .map(EnvironmentDescription::environmentId)
+                    .collect(Collectors.toList());
+
+            if (environmentIds.size() != environmentNames.size()) {
+                return FormValidation.error("Found %d of %d environments (environmentIds: %s)",
+                        environmentIds.size(), environmentNames.size(), String.join(", ", environmentIds));
+            }
+
+            return FormValidation.ok("Environment found (environmentIds: %s)", String.join(", ", environmentIds));
+        }
+
+        @POST
         public FormValidation doValidateUpload(@QueryParameter("applicationName") String applicationName,
                                                @QueryParameter("bucketName") String bucketName,
                                                @QueryParameter("keyPrefix") String keyPrefix,
@@ -463,25 +513,9 @@ public class AWSEBDeploymentBuilder extends Builder implements SimpleBuildStep {
                     defaultIfBlank(applicationName, "<ERROR: MISSING APPLICATION NAME>"),
                     defaultIfBlank(versionLabelFormat, "<ERROR: MISSING VERSION LABEL FORMAT>"));
 
-            String targetPath = Util.escape(String.format("s3://%s/%s",
-                    defaultIfBlank(bucketName, "[default account bucket for region]"),
-                    objectKey));
-
-            final String resultingMessage = format("Your object will be uploaded to S3 as: <code>%s</code> (<i>note replacements will apply</i>)", targetPath);
-
-            return FormValidation.okWithMarkup(resultingMessage);
-        }
-    }
-
-    public static class AWSCredentialsListBoxModel extends
-            AbstractIdCredentialsListBoxModel<AWSCredentialsListBoxModel, AmazonWebServicesCredentials> {
-
-        /**
-         * {@inheritDoc}
-         */
-        @NonNull
-        protected String describe(@NonNull AmazonWebServicesCredentials c) {
-            return CredentialsNameProvider.name(c);
+            // Plain text on purpose: Jenkins escapes it, so nothing typed in the form ends up as markup
+            return FormValidation.ok("Your object will be uploaded to S3 as: s3://%s/%s (note replacements will apply)",
+                    defaultIfBlank(bucketName, "[default account bucket for region]"), objectKey);
         }
     }
 

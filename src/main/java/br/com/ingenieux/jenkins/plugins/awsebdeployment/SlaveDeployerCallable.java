@@ -16,15 +16,15 @@
 
 package br.com.ingenieux.jenkins.plugins.awsebdeployment;
 
+import java.io.PrintStream;
 import java.io.Serializable;
 
 import br.com.ingenieux.jenkins.plugins.awsebdeployment.cmd.DeployerChain;
 import br.com.ingenieux.jenkins.plugins.awsebdeployment.cmd.DeployerContext;
+import br.com.ingenieux.jenkins.plugins.awsebdeployment.cmd.DeploymentResult;
 import jenkins.security.MasterToSlaveCallable;
-import lombok.AllArgsConstructor;
-import lombok.RequiredArgsConstructor;
 
-public class SlaveDeployerCallable extends MasterToSlaveCallable<Boolean, Exception>
+public class SlaveDeployerCallable extends MasterToSlaveCallable<DeploymentResult, Exception>
     implements Serializable {
 
   private static final long serialVersionUID = 1L;
@@ -36,9 +36,19 @@ public class SlaveDeployerCallable extends MasterToSlaveCallable<Boolean, Except
   }
 
   @Override
-  public Boolean call() throws Exception {
+  public DeploymentResult call() throws Exception {
     DeployerChain deployerChain = new DeployerChain(deployerContext);
 
-    return deployerChain.perform();
+    try {
+      return deployerChain.perform();
+    } finally {
+      // On an agent the build log is buffered: without this the last lines can show up late, or after
+      // the stack trace of whatever made the chain fail
+      PrintStream logger = deployerContext.getLogger();
+
+      if (null != logger) {
+        logger.flush();
+      }
+    }
   }
 }

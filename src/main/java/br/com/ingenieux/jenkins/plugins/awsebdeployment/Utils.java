@@ -20,12 +20,10 @@
 package br.com.ingenieux.jenkins.plugins.awsebdeployment;
 
 import hudson.FilePath;
-import hudson.model.AbstractBuild;
-import org.apache.commons.lang.StringUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.jenkinsci.plugins.tokenmacro.MacroEvaluationException;
 import org.jenkinsci.plugins.tokenmacro.TokenMacro;
 
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Properties;
@@ -78,6 +76,11 @@ public class Utils implements Constants {
         public String r( String value )
             throws MacroEvaluationException, IOException, InterruptedException
         {
+            // Pipeline calls leave out what they do not set
+            if (null == value) {
+                return null;
+            }
+
             return strip( TokenMacro.expandAll(build, workspace, listener, value ) );
         }
     }

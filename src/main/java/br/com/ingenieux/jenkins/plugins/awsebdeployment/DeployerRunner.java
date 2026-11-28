@@ -17,17 +17,21 @@
 package br.com.ingenieux.jenkins.plugins.awsebdeployment;
 
 import br.com.ingenieux.jenkins.plugins.awsebdeployment.cmd.DeployerContext;
+import br.com.ingenieux.jenkins.plugins.awsebdeployment.cmd.DeployerCredentials;
+import br.com.ingenieux.jenkins.plugins.awsebdeployment.cmd.DeploymentResult;
+import hudson.AbortException;
 import hudson.FilePath;
 import hudson.Launcher;
 import hudson.model.Run;
 import hudson.model.TaskListener;
-import hudson.remoting.Future;
 import hudson.remoting.VirtualChannel;
-import org.jenkinsci.plugins.tokenmacro.MacroEvaluationException;
 
-import java.io.IOException;
+import static org.apache.commons.lang3.StringUtils.isNotBlank;
 
-public class DeployerRunner {
+/**
+ * Controller side of a deployment, shared by the build step and the Pipeline step
+ */
+class DeployerRunner {
     private final Run<?, ?> build;
 
     private final Launcher launcher;
@@ -38,29 +42,51 @@ public class DeployerRunner {
 
     private final AWSEBDeploymentConfig config;
 
-    DeployerRunner(Run<?, ?> build, FilePath ws, Launcher launcher, TaskListener listener, AWSEBDeploymentBuilder deploymentBuilder) throws InterruptedException, MacroEvaluationException, IOException {
+    private final String existingVersionLabel;
+
+    /**
+     * @param existingVersionLabel an application version to deploy as it is, or null to package and
+     *                             upload a new one
+     */
+    DeployerRunner(Run<?, ?> build, FilePath ws, Launcher launcher, TaskListener listener,
+                   AWSEBDeploymentConfig config, String existingVersionLabel) {
         this.build = build;
         this.launcher = launcher;
         this.listener = listener;
         this.workspace = ws;
-        this.config = deploymentBuilder.getConfig().replacedCopy(new Utils.Replacer(build, workspace, listener));
+        this.config = config;
+        this.existingVersionLabel = existingVersionLabel;
     }
 
-    public boolean perform() throws Exception {
+    DeploymentResult perform() throws Exception {
+        AWSEBDeploymentConfig config = this.config.replacedCopy(new Utils.Replacer(build, workspace, listener));
+
+        if (null != existingVersionLabel) {
+            config.setVersionLabelFormat(existingVersionLabel);
+        }
+
         FilePath rootFileObject = new FilePath(this.workspace, config.getRootObject());
 
-        final DeployerContext
-                deployerContext = new DeployerContext(config, rootFileObject, listener);
+        // Credentials are resolved here, on the controller: the chain below may run on an agent, where
+        // there is no Jenkins instance to look them up in. Blank means "default AWS provider chain of
+        // whichever node runs the step".
+        DeployerCredentials credentials = null;
 
-        final VirtualChannel channel = launcher.getChannel();
+        if (isNotBlank(config.getCredentialId())) {
+            credentials = DeployerCredentials.from(
+                    AWSClientFactory.lookupNamedCredential(config.getCredentialId(), build).resolveCredentials());
+        }
+
+        DeployerContext deployerContext = new DeployerContext(config, rootFileObject, listener, credentials);
+
+        deployerContext.setCreateVersion(null == existingVersionLabel);
+
+        VirtualChannel channel = launcher.getChannel();
 
         if (null == channel)
-            throw new IllegalStateException("Null Channel (?)");
+            throw new AbortException("Agent is offline: no channel to run the deployment on");
 
-        final Future<Boolean>
-                booleanFuture =
-                channel.callAsync(new SlaveDeployerCallable(deployerContext));
-
-        return booleanFuture.get();
+        // Rethrows whatever the chain threw on the node, and cancels it there when the build is aborted
+        return channel.call(new SlaveDeployerCallable(deployerContext));
     }
 }
