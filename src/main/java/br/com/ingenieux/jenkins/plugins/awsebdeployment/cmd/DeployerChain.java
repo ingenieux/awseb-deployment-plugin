@@ -19,10 +19,16 @@
 
 package br.com.ingenieux.jenkins.plugins.awsebdeployment.cmd;
 
-import com.google.common.collect.Lists;
+import org.apache.commons.lang3.StringUtils;
+import software.amazon.awssdk.services.elasticbeanstalk.model.EnvironmentDescription;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.ListIterator;
+import java.util.Set;
 
 /**
  * Represents a chain of responsibility of deployment steps
@@ -36,9 +42,29 @@ public class DeployerChain {
         this.c = deployerContext;
     }
 
-    public boolean perform() throws Exception {
+    /**
+     * @return what was deployed. A failed deployment throws.
+     */
+    public DeploymentResult perform() throws Exception {
         buildCommandList();
 
+        try {
+            boolean upToDate = run();
+
+            return new DeploymentResult(c, upToDate, describeEnvironments());
+        } finally {
+            if (null != c.getS3())
+                c.getS3().close();
+
+            if (null != c.getAwseb())
+                c.getAwseb().close();
+        }
+    }
+
+    /**
+     * @return true when a command found there was nothing (more) to do
+     */
+    private boolean run() throws Exception {
         ListIterator<DeployerCommand> itCommand = commandList.listIterator();
 
         boolean abortedOnPerform = false;
@@ -69,7 +95,12 @@ public class DeployerChain {
             try {
                 prevCommand.release();
             } catch (Exception exc) {
-                resultingException = exc;
+                // The failure that stopped the chain is the one to report
+                if (null == resultingException) {
+                    resultingException = exc;
+                } else {
+                    resultingException.addSuppressed(exc);
+                }
             }
         }
 
@@ -79,15 +110,61 @@ public class DeployerChain {
         return abortedOnPerform;
     }
 
-    @SuppressWarnings({"unchecked"})
+    /**
+     * The configured environments once everything (CNAME swap and termination included) is over
+     */
+    private List<DeploymentResult.Environment> describeEnvironments() {
+        if (c.config.isSkipEnvironmentUpdates()) {
+            return Collections.emptyList();
+        }
+
+        Set<String> names = new HashSet<>();
+
+        for (String name : c.config.getEnvironmentName().replaceAll("\\s", "").split(",")) {
+            names.add(name);
+
+            if (c.config.isZeroDowntime()) {
+                names.add(ZeroDowntime.alternateName(name));
+            }
+        }
+
+        List<DeploymentResult.Environment> result = new ArrayList<>();
+
+        try {
+            for (EnvironmentDescription environment : c.getAwseb().describeEnvironments(r -> r
+                    .applicationName(c.config.getApplicationName())
+                    .includeDeleted(false)
+            ).environments()) {
+                if (names.contains(environment.environmentName())
+                        && !StringUtils.startsWith(environment.statusAsString(), "Terminat")) {
+                    result.add(new DeploymentResult.Environment(environment));
+                }
+            }
+        } catch (Exception e) {
+            // The deployment is over and went through: failing it now would only mislead
+            c.getLogger().println(String.format(
+                    "Unable to describe the environments for the result (%s): it lists none", e.getMessage()));
+
+            return Collections.emptyList();
+        }
+
+        return result;
+    }
+
     private void buildCommandList() {
-        this.commandList = Lists.newArrayList(
+        this.commandList = new ArrayList<>(Arrays.asList(
                 new DeployerCommand.InitLogger(),
                 new DeployerCommand.ValidateParameters(),
-                new DeployerCommand.InitAWS(),
-                new BuildAndUploadArchive(),
-                new DeployerCommand.CreateApplicationVersion()
-        );
+                new DeployerCommand.InitAWS()
+        ));
+
+        if (c.isCreateVersion()) {
+            commandList.add(new BuildAndUploadArchive());
+
+            commandList.add(new DeployerCommand.CreateApplicationVersion());
+        } else {
+            commandList.add(new DeployerCommand.CheckApplicationVersion());
+        }
 
         if (!c.config.isSkipEnvironmentUpdates()) {
             if (c.config.isZeroDowntime()) {
@@ -102,15 +179,14 @@ public class DeployerChain {
                 commandList.add(new DeployerCommand.UpdateApplicationVersion());
             }
 
-            if (c.config.isCheckHealth()) {
+            // Zero downtime swaps the users over to the clone: it has to be healthy, whatever checkHealth says
+            if (c.config.isCheckHealth() || c.config.isZeroDowntime()) {
                 commandList.add(new DeployerCommand.WaitForEnvironment(WaitFor.Both));
             } else {
                 commandList.add(new DeployerCommand.WaitForEnvironment(WaitFor.Status));
             }
 
             commandList.add(new DeployerCommand.MarkAsSuccessful());
-
-            commandList.add(new DeployerCommand.VerifyVersion());
         }
     }
 }

@@ -1,7 +1,0 @@
-syntax:glob
-*.iml
-*.log
-.classpath
-.project
-.settings
-target

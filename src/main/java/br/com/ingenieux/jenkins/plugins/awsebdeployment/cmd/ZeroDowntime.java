@@ -16,231 +16,241 @@
 
 package br.com.ingenieux.jenkins.plugins.awsebdeployment.cmd;
 
-import com.amazonaws.services.elasticbeanstalk.model.*;
-import com.google.common.collect.Lists;
-import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
-import org.apache.commons.lang.StringUtils;
+import hudson.AbortException;
+import org.apache.commons.lang3.StringUtils;
+import software.amazon.awssdk.services.elasticbeanstalk.model.EnvironmentDescription;
 
-import java.util.Collections;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.ListIterator;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
-import static org.apache.commons.lang.StringUtils.isNotBlank;
-
-@SuppressFBWarnings({"EQ_DOESNT_OVERRIDE_EQUALS"})
+/**
+ * Blue/green: clones each environment with the new version next to the live one and, once the rest of
+ * the chain found the clones healthy, swaps the CNAMEs and terminates the old ones.
+ *
+ * <p>An environment configured as <code>name</code> lives alternately as <code>name</code> and
+ * <code>name-2</code>: whichever exists is the live one, and the clone takes the other name.
+ */
 public class ZeroDowntime extends DeployerCommand {
-    private List<String> environmentNames;
+    private static final String SUFFIX = "-2";
 
-    private String environmentId;
+    /**
+     * live environmentId -> clone environmentId
+     */
+    private final Map<String, String> clones = new LinkedHashMap<>();
 
-    private String templateName;
+    private final List<String> templateNames = new ArrayList<>();
 
     @Override
     public boolean perform() throws Exception {
-        environmentNames = generateEnvironmentNames();
+        Map<String, EnvironmentDescription> byName = new LinkedHashMap<>();
+        Set<String> terminating = new HashSet<>();
 
-        EnvironmentDescription environmentDescription;
-
-        for (String environmentName : environmentNames) {
-            try {
-                List<String> envName = Lists.newArrayList(environmentName);
-
-                environmentDescription = lookupEnvironmentIds(envName);
-
-                environmentId = environmentDescription.getEnvironmentId();
-
-            } catch (InvalidDeploymentTypeException exc) {
-                log("Zero Downtime isn't valid for Worker Environments.");
-
-                return true;
-            } catch (InvalidEnvironmentsSizeException exc) {
-                log("Unable to find any suitable environment. Aborting.");
-
-                return true;
-            }
-
-            if (environmentDescription.getVersionLabel().equals(getVersionLabel())) {
-                log("The version to deploy and currently used are the same. Even if you overwrite, AWSEB won't allow you to update." +
-                        "Skipping.");
-
-                return true;
-            }
-
-            templateName = createConfigurationTemplate(environmentId);
-
-            String
-                    clonedEnvironmentId =
-                    createEnvironment(getVersionLabel(), getVersionDescription(), templateName, environmentNames);
-
-            setEnvironmentId(clonedEnvironmentId);
-
-            log("From now on, we'll use '%s' as the environmentId, but once finished, we'll swap and replace with '%s'", getEnvironmentId(), environmentId);
-
-        }
-        return false;
-    }
-
-    private List<String> generateEnvironmentNames() {
-        List<String> newEnvironmentNames = Lists.newArrayList(getEnvironmentNames());
-
-        for (final ListIterator<String> iterator = newEnvironmentNames.listIterator(); iterator.hasNext(); ) {
-            final String environmentName = iterator.next();
-
-            boolean tooLong = environmentName.length() > (MAX_ENVIRONMENT_NAME_LENGTH - 2);
-
-            if (tooLong) {
-                String shortenedEnvironmentName = environmentName.substring(0, environmentName.length() - 2);
-                iterator.set(shortenedEnvironmentName + "-2");
+        for (EnvironmentDescription environment : c.getAwseb().describeEnvironments(r -> r
+                .applicationName(c.config.getApplicationName())
+                .includeDeleted(false)
+        ).environments()) {
+            // A previous deployment may still be terminating the environment it replaced
+            if (StringUtils.startsWith(environment.statusAsString(), "Terminat")) {
+                terminating.add(environment.environmentName());
+            } else {
+                byName.put(environment.environmentName(), environment);
             }
         }
 
-        return newEnvironmentNames;
-    }
+        // live environment -> name for its clone. Everything is checked before anything is created.
+        Map<EnvironmentDescription, String> plan = new LinkedHashMap<>();
 
-    private String createEnvironment(String versionLabel, String versionDescription, String templateName,
-                                     List<String> environmentNames) throws InvalidDeploymentTypeException {
-        log("Creating environment based on application %s @ %s from version %s and configuration template %s",
-                c.config.getApplicationName(), StringUtils.join(environmentNames, "/"), versionLabel, templateName);
+        for (String name : getEnvironmentNames()) {
+            String alternateName = alternateName(name);
 
-        String newEnvironmentName = environmentNames.get(0);
+            EnvironmentDescription named = byName.get(name);
+            EnvironmentDescription alternate = byName.get(alternateName);
 
-        for (String environmentName : environmentNames) {
-            try {
-                lookupEnvironmentIds(Collections.singletonList(environmentName));
-            } catch (InvalidEnvironmentsSizeException e) {
-                newEnvironmentName = environmentName;
-
-                break;
+            if (null == named && null == alternate) {
+                throw new AbortException(String.format("Unable to find environment '%s' (or '%s') in application '%s'",
+                        name, alternateName, c.config.getApplicationName()));
             }
-        }
 
-        CreateEnvironmentRequest request = new CreateEnvironmentRequest()
-                .withEnvironmentName(newEnvironmentName).withVersionLabel(versionLabel)
-                .withDescription(versionDescription).withApplicationName(c.config.getApplicationName())
-                .withTemplateName(templateName);
+            if (null != named && null != alternate) {
+                throw new AbortException(String.format(
+                        "Both '%s' and '%s' exist: terminate the one that is not live before deploying", name, alternateName));
+            }
 
-        return getAwseb().createEnvironment(request).getEnvironmentId();
-    }
+            EnvironmentDescription live = null != named ? named : alternate;
+            String cloneName = null != named ? alternateName : name;
 
-    private void terminateEnvironment(String environmentId) {
-        final DescribeEnvironmentsResult result = getAwseb().describeEnvironments(new DescribeEnvironmentsRequest().withEnvironmentIds(environmentId).withIncludeDeleted(false));
+            if (null != live.tier() && WORKER_ENVIRONMENT_TYPE.equals(live.tier().name())) {
+                throw new AbortException(String.format("Zero Downtime isn't valid for Worker Environments ('%s')",
+                        live.environmentName()));
+            }
 
-        if (result.getEnvironments().isEmpty()) {
-            log("Environment environmentId '%s' was already finished.");
-            return;
-        }
-
-        log("Terminating environment %s", environmentId);
-
-        TerminateEnvironmentRequest
-                request =
-                new TerminateEnvironmentRequest().withEnvironmentId(environmentId);
-
-        getAwseb().terminateEnvironment(request);
-    }
-
-    private void swapEnvironmentCnames(String environmentId, String clonedEnvironmentId)
-            throws InterruptedException {
-        log("Swapping CNAMEs from environment %s to %s", environmentId, clonedEnvironmentId);
-
-        SwapEnvironmentCNAMEsRequest request = new SwapEnvironmentCNAMEsRequest()
-                .withSourceEnvironmentId(environmentId).withDestinationEnvironmentId(clonedEnvironmentId);
-
-        getAwseb().swapEnvironmentCNAMEs(request);
-
-        Thread.sleep(TimeUnit.SECONDS.toMillis(SLEEP_TIME / 6)); //So the CNAMEs will swap
-    }
-
-    private String createConfigurationTemplate(String environmentId) {
-        log("Creating configuration template from application %s with label %s", c.config.getApplicationName(),
-                getVersionLabel());
-
-        CreateConfigurationTemplateRequest request = new CreateConfigurationTemplateRequest()
-                .withApplicationName(c.config.getApplicationName())
-                .withEnvironmentId(environmentId)
-                .withTemplateName("tmp-" + getVersionLabel());
-
-        return getAwseb().createConfigurationTemplate(request).getTemplateName();
-    }
-
-    private EnvironmentDescription lookupEnvironmentIds(List<String> environmentNames) throws InvalidEnvironmentsSizeException, InvalidDeploymentTypeException {
-        DescribeEnvironmentsResult environments = getAwseb()
-                .describeEnvironments(new DescribeEnvironmentsRequest()
-                        .withApplicationName(c.config.getApplicationName())
-                        .withIncludeDeleted(false));
-
-        for (EnvironmentDescription env : environments.getEnvironments()) {
-            if (environmentNames.contains(env.getEnvironmentName())) {
-                if (WORKER_ENVIRONMENT_TYPE.equals(env.getTier().getName())) {
-                    throw new InvalidDeploymentTypeException();
+            if (c.getVersionLabel().equals(live.versionLabel())) {
+                if (STATUS_READY.equals(live.statusAsString()) && GREEN_HEALTH.equals(live.healthAsString())) {
+                    log("Environment '%s' already runs version '%s'. Skipping it.", live.environmentName(), c.getVersionLabel());
+                    continue;
                 }
 
-                return env;
+                if (!STATUS_READY.equals(live.statusAsString())) {
+                    throw new AbortException(String.format(
+                            "Environment '%s' is '%s' on version '%s': deploy again once it is 'Ready'",
+                            live.environmentName(), live.statusAsString(), c.getVersionLabel()));
+                }
             }
+
+            if (terminating.contains(cloneName)) {
+                throw new AbortException(String.format(
+                        "Environment '%s' is still terminating: deploy again once it is gone", cloneName));
+            }
+
+            plan.put(live, cloneName);
         }
 
-        throw new InvalidEnvironmentsSizeException(c.config.getApplicationName(), environmentNames.get(0), environments.getEnvironments().size());
-    }
+        if (plan.isEmpty()) {
+            log("Nothing to update.");
 
-    @Override
-    public boolean release() throws Exception {
-        if (isSuccessfulP()) {
-            swapEnvironmentCnames(environmentId, getEnvironmentId());
+            return true;
+        }
 
-            deleteTemplateName(templateName);
+        for (Map.Entry<EnvironmentDescription, String> entry : plan.entrySet()) {
+            String liveId = entry.getKey().environmentId();
+            String templateName = StringUtils.left("tmp-" + liveId + "-" + c.getVersionLabel(), 100);
 
-            terminateEnvironment(environmentId);
-        } else if (isNotBlank(getEnvironmentId())) {
-            log("Rolling back on candidate environmentId '%s'", getEnvironmentId());
+            log("Creating configuration template '%s' from environment '%s'", templateName, liveId);
 
-            terminateEnvironment(getEnvironmentId());
+            c.getAwseb().createConfigurationTemplate(r -> r
+                    .applicationName(c.config.getApplicationName())
+                    .environmentId(liveId)
+                    .templateName(templateName));
+
+            templateNames.add(templateName);
+
+            log("Creating environment '%s' from version '%s' and configuration template '%s'",
+                    entry.getValue(), c.getVersionLabel(), templateName);
+
+            String cloneId = c.getAwseb().createEnvironment(r -> r
+                    .applicationName(c.config.getApplicationName())
+                    .environmentName(entry.getValue())
+                    .versionLabel(c.getVersionLabel())
+                    .description(c.getVersionDescription())
+                    .templateName(templateName)
+            ).environmentId();
+
+            clones.put(liveId, cloneId);
+
+            // What the rest of the chain waits on
+            c.setEnvironmentId(String.join(",", clones.values()));
+
+            log("From now on, we'll use '%s' as the environmentId, but once finished, we'll swap and replace '%s'",
+                    cloneId, liveId);
         }
 
         return false;
     }
 
-    private void deleteTemplateName(String templateName) {
-        log("Excluding template name '%s'", templateName);
+    /**
+     * Every step runs even when an earlier one failed, so that a failure leaves as little behind as
+     * possible; the first failure is thrown at the end, the others attached to it.
+     */
+    @Override
+    public void release() throws Exception {
+        List<Exception> failures = new ArrayList<>();
 
-        getAwseb().deleteConfigurationTemplate(new DeleteConfigurationTemplateRequest(c.config.getApplicationName(), templateName));
-    }
+        // Clones that did not take over: the failed deployment, or a swap that did not go through
+        List<String> rollbacks = new ArrayList<>();
+        // Live environments whose clone took over
+        List<String> replaced = new ArrayList<>();
 
-    public static class InvalidDeploymentTypeException extends Exception {
-        private static final long serialVersionUID = 1L;
+        for (Map.Entry<String, String> clone : clones.entrySet()) {
+            if (!c.isSuccessfulP()) {
+                rollbacks.add(clone.getValue());
+                continue;
+            }
 
-        InvalidDeploymentTypeException() {
-            super("Invalid Deployment Type");
+            log("Swapping CNAMEs from environment %s to %s", clone.getKey(), clone.getValue());
+
+            try {
+                c.getAwseb().swapEnvironmentCNAMEs(r -> r
+                        .sourceEnvironmentId(clone.getKey())
+                        .destinationEnvironmentId(clone.getValue()));
+
+                replaced.add(clone.getKey());
+            } catch (Exception e) {
+                log("Unable to swap CNAMEs from %s to %s (%s): %s stays live", clone.getKey(), clone.getValue(),
+                        e.getMessage(), clone.getKey());
+
+                failures.add(e);
+                rollbacks.add(clone.getValue());
+            }
+        }
+
+        if (!replaced.isEmpty()) {
+            // So the CNAMEs will swap
+            Thread.sleep(TimeUnit.SECONDS.toMillis(Math.min(getSleepSeconds(), SLEEP_TIME / 6)));
+        }
+
+        for (String cloneId : rollbacks) {
+            log("Rolling back on candidate environmentId '%s'", cloneId);
+
+            terminateEnvironment(cloneId, failures);
+        }
+
+        for (String templateName : templateNames) {
+            log("Excluding template name '%s'", templateName);
+
+            try {
+                c.getAwseb().deleteConfigurationTemplate(r -> r
+                        .applicationName(c.config.getApplicationName())
+                        .templateName(templateName));
+            } catch (Exception e) {
+                log("Unable to delete configuration template '%s' (%s)", templateName, e.getMessage());
+
+                failures.add(e);
+            }
+        }
+
+        for (String liveId : replaced) {
+            terminateEnvironment(liveId, failures);
+        }
+
+        if (!failures.isEmpty()) {
+            Exception first = failures.get(0);
+
+            for (Exception other : failures.subList(1, failures.size())) {
+                first.addSuppressed(other);
+            }
+
+            throw first;
         }
     }
 
-    public static class InvalidEnvironmentsSizeException extends Exception {
+    /**
+     * The other name an environment configured as <code>name</code> lives under
+     */
+    static String alternateName(String name) {
+        return StringUtils.left(name, MAX_ENVIRONMENT_NAME_LENGTH - SUFFIX.length()) + SUFFIX;
+    }
 
-        private static final long serialVersionUID = 1L;
+    private void terminateEnvironment(String environmentId, List<Exception> failures) {
+        try {
+            if (c.getAwseb().describeEnvironments(r -> r.environmentIds(environmentId).includeDeleted(false))
+                    .environments().isEmpty()) {
+                log("Environment environmentId '%s' was already finished.", environmentId);
+                return;
+            }
 
-        private final String applicationName;
+            log("Terminating environment %s", environmentId);
 
-        private final String environmentName;
+            c.getAwseb().terminateEnvironment(r -> r.environmentId(environmentId));
+        } catch (Exception e) {
+            log("Unable to terminate environment %s (%s): terminate it by hand, or the next deployment will find"
+                    + " both names in use", environmentId, e.getMessage());
 
-        private final int environmentCount;
-
-        InvalidEnvironmentsSizeException(String applicationName, String environmentName, int environmentCount) {
-            super();
-            this.applicationName = applicationName;
-            this.environmentName = environmentName;
-            this.environmentCount = environmentCount;
-        }
-
-        public String getApplicationName() {
-            return applicationName;
-        }
-
-        public String getEnvironmentName() {
-            return environmentName;
-        }
-
-        public int getEnvironmentCount() {
-            return this.environmentCount;
+            failures.add(e);
         }
     }
 }

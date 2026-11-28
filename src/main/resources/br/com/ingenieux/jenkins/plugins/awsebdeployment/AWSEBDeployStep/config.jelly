@@ -1,0 +1,11 @@
+<?jelly escape-by-default='true'?>
+<j:jelly xmlns:j="jelly:core" xmlns:st="jelly:stapler" xmlns:f="/lib/form">
+    <!-- Same form as the build step; only the version to deploy is extra -->
+    <st:include class="br.com.ingenieux.jenkins.plugins.awsebdeployment.AWSEBDeploymentBuilder" page="config.jelly"/>
+
+    <f:section title="Promotion">
+        <f:entry title="Existing Version Label" field="versionLabel">
+            <f:textbox/>
+        </f:entry>
+    </f:section>
+</j:jelly>

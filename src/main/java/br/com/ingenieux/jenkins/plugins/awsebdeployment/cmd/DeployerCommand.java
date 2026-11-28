@@ -19,23 +19,27 @@ package br.com.ingenieux.jenkins.plugins.awsebdeployment.cmd;
 import br.com.ingenieux.jenkins.plugins.awsebdeployment.AWSClientFactory;
 import br.com.ingenieux.jenkins.plugins.awsebdeployment.Constants;
 import br.com.ingenieux.jenkins.plugins.awsebdeployment.Utils;
-import com.amazonaws.services.elasticbeanstalk.AWSElasticBeanstalkClient;
-import com.amazonaws.services.elasticbeanstalk.model.*;
-import com.amazonaws.services.s3.AmazonS3Client;
-import com.amazonaws.util.VersionInfoUtils;
-import com.google.common.collect.Sets;
-import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
-import hudson.Util;
-import lombok.Data;
-import lombok.experimental.Delegate;
-import org.apache.commons.lang.Validate;
+import hudson.AbortException;
+import org.apache.commons.lang3.Validate;
+import software.amazon.awssdk.core.util.VersionInfo;
+import software.amazon.awssdk.services.elasticbeanstalk.model.EnvironmentDescription;
+import software.amazon.awssdk.services.elasticbeanstalk.model.EventDescription;
 
-import java.util.*;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
-@Data
+/**
+ * A step of the deployment. A step that cannot go on throws: {@link AbortException} for an expected
+ * failure (the build fails with just the message), anything else for an unexpected one.
+ */
 public class DeployerCommand implements Constants {
-    @Delegate
     protected DeployerContext c;
 
     void setDeployerContext(DeployerContext c) {
@@ -45,48 +49,41 @@ public class DeployerCommand implements Constants {
     /**
      * Called on start of chain
      *
-     * @return false if successful, true if chain must be aborted
-     * @throws Exception Returned Exception
+     * @return true to stop the chain here with nothing left to do: the deployment is still a success
+     * @throws Exception when the deployment failed
      */
     public boolean perform() throws Exception {
         return false;
     }
 
     /**
-     * Called on end of chain
+     * Called on end of chain, in reverse order, for every command whose perform() was called
      *
-     * @return false if successful, true if chain must be aborted
-     * @throws Exception Returned Exception
+     * @throws Exception when the cleanup failed
      */
-    public boolean release() throws Exception {
-        return false;
+    public void release() throws Exception {
     }
 
-    /**
-     * Logger Helper
-     *
-     * @param message message
-     * @param args    args
-     */
     protected void log(String message, Object... args) {
-        String formattedMessage = String.format(message, args);
-
-        getLogger().print(Util.escape(formattedMessage));
-        getLogger().println();
+        c.getLogger().println(String.format(message, args));
     }
 
     /**
      * Shortcut for Environment Ids
      */
     Collection<String> getEnvironmentIds() {
-        return Sets.newHashSet(c.getEnvironmentId().split(","));
+        return new LinkedHashSet<>(Arrays.asList(c.getEnvironmentId().split(",")));
     }
 
     /**
      * Shortcut for Environment Names
      */
     Collection<String> getEnvironmentNames() {
-        return Sets.newHashSet(c.config.getEnvironmentName().replaceAll("\\s", "").split(","));
+        return new LinkedHashSet<>(Arrays.asList(c.config.getEnvironmentName().replaceAll("\\s", "").split(",")));
+    }
+
+    int getSleepSeconds() {
+        return c.getConfig().getSleepTime() != null ? c.getConfig().getSleepTime() : SLEEP_TIME;
     }
 
     /**
@@ -95,15 +92,10 @@ public class DeployerCommand implements Constants {
     public static class InitLogger extends DeployerCommand {
         @Override
         public boolean perform() {
-            /*
-             * When Running Remotely, we use loggerOut pipe.
-             *
-             * Locally, we already set logger instance
-             */
-            if (null == getLogger())
-                setLogger(getListener().getLogger());
+            if (null == c.getLogger())
+                c.setLogger(c.getListener().getLogger());
 
-            log("AWSEB Deployment Plugin Version %s (aws-java-sdk version: %s)", Utils.getVersion(), VersionInfoUtils.getVersion());
+            log("AWSEB Deployment Plugin Version %s (AWS SDK for Java version: %s)", Utils.getVersion(), VersionInfo.SDK_VERSION);
 
             return false;
         }
@@ -115,18 +107,22 @@ public class DeployerCommand implements Constants {
     public static class ValidateParameters extends DeployerCommand {
         @Override
         public boolean perform() throws Exception {
-            setVersionLabel(getConfig().getVersionLabelFormat());
-            setVersionDescription(getConfig().getVersionDescriptionFormat());
+            c.setVersionLabel(c.getConfig().getVersionLabelFormat());
+            c.setVersionDescription(c.getConfig().getVersionDescriptionFormat());
 
-            if (!getConfig().isSkipEnvironmentUpdates()) {
-                Validate.isTrue(!getEnvironmentNames().isEmpty(), "Empty/blank environmentName parameter");
+            if (!c.getConfig().isSkipEnvironmentUpdates()) {
+                Validate.notBlank(c.config.getEnvironmentName(), "Empty/blank environmentName parameter");
             }
 
             Validate.notEmpty(c.config.getApplicationName(), "Empty/blank applicationName parameter");
 
-            Validate.notEmpty(getVersionLabel(), "Empty/blank versionLabel parameter");
+            Validate.notEmpty(c.getVersionLabel(), "Empty/blank versionLabel parameter");
 
-            Validate.isTrue(getRootFileObject().exists(), "Root Object doesn't exist");
+            if (c.isCreateVersion()) {
+                Validate.isTrue(c.getRootFileObject().exists(), "Root Object doesn't exist");
+            }
+
+            Validate.notBlank(c.config.getAwsRegion(), "Empty/blank awsRegion parameter");
 
             return false;
         }
@@ -137,15 +133,39 @@ public class DeployerCommand implements Constants {
      */
     public static class InitAWS extends DeployerCommand {
         @Override
+        public boolean perform() {
+            log("Using region: '%s'", c.getConfig().getAwsRegion());
+
+            // Runs on the agent: credentials were resolved on the controller (null = default provider chain)
+            AWSClientFactory factory = AWSClientFactory.getClientFactory(
+                    null == c.getCredentials() ? null : c.getCredentials().toProvider(), c.getConfig().getAwsRegion());
+
+            // Only tests hand in a context that already has clients
+            if (null == c.getS3())
+                c.setS3(factory.s3());
+
+            if (null == c.getAwseb())
+                c.setAwseb(factory.elasticBeanstalk());
+
+            return false;
+        }
+    }
+
+    /**
+     * Instead of creating a version: checks that the one to deploy exists
+     */
+    public static class CheckApplicationVersion extends DeployerCommand {
+        @Override
         public boolean perform() throws Exception {
-            AWSClientFactory factory;
+            if (c.getAwseb().describeApplicationVersions(r -> r
+                    .applicationName(c.config.getApplicationName())
+                    .versionLabels(c.getVersionLabel())
+            ).applicationVersions().isEmpty()) {
+                throw new AbortException(String.format("Application '%s' has no version '%s'",
+                        c.config.getApplicationName(), c.getVersionLabel()));
+            }
 
-            factory = AWSClientFactory.getClientFactory(getConfig().getCredentialId(), getConfig().getAwsRegion());
-
-            log("Using region: '%s'", getConfig().getAwsRegion());
-
-            setS3(factory.getService(AmazonS3Client.class));
-            setAwseb(factory.getService(AWSElasticBeanstalkClient.class));
+            log("Deploying existing version '%s'", c.getVersionLabel());
 
             return false;
         }
@@ -158,66 +178,66 @@ public class DeployerCommand implements Constants {
         @Override
         public boolean perform() {
             log("Creating application version %s for application %s for path %s",
-                    getVersionLabel(), c.config.getApplicationName(), getS3ObjectPath());
+                    c.getVersionLabel(), c.config.getApplicationName(), c.getS3ObjectPath());
 
-            CreateApplicationVersionRequest cavRequest = new CreateApplicationVersionRequest()
-                    .withApplicationName(c.config.getApplicationName())
-                    .withAutoCreateApplication(true)
-                    .withSourceBundle(new S3Location(c.config.getBucketName(), getObjectKey()))
-                    .withVersionLabel(getVersionLabel())
-                    .withDescription(getVersionDescription());
+            String created = c.getAwseb().createApplicationVersion(r -> r
+                    .applicationName(c.config.getApplicationName())
+                    .autoCreateApplication(true)
+                    .sourceBundle(b -> b.s3Bucket(c.config.getBucketName()).s3Key(c.getObjectKey()))
+                    .versionLabel(c.getVersionLabel())
+                    .description(c.getVersionDescription())
+            ).applicationVersion().versionLabel();
 
-            final CreateApplicationVersionResult result = getAwseb().createApplicationVersion(cavRequest);
-
-            log("Created version: %s", result.getApplicationVersion().getVersionLabel());
+            log("Created version: %s", created);
 
             return false;
         }
     }
 
     /**
-     * Lookups Environment Id - Aborting Deployment if not found.
+     * Looks up the ids of the environments to update. Every configured environment has to exist.
      */
     public static class LookupEnvironmentId extends DeployerCommand {
         @Override
-        public boolean perform() {
-            DescribeEnvironmentsRequest req = new DescribeEnvironmentsRequest().
-                    withApplicationName(c.config.getApplicationName()).
-                    withEnvironmentNames(getEnvironmentNames()).
-                    withIncludeDeleted(false);
+        public boolean perform() throws Exception {
+            List<EnvironmentDescription> environments = c.getAwseb().describeEnvironments(r -> r
+                    .applicationName(c.config.getApplicationName())
+                    .environmentNames(getEnvironmentNames())
+                    .includeDeleted(false)
+            ).environments();
 
-            DescribeEnvironmentsResult result = getAwseb().describeEnvironments(req);
+            Set<String> missing = new LinkedHashSet<>(getEnvironmentNames());
+            List<String> environmentIds = new ArrayList<>();
 
+            for (EnvironmentDescription environment : environments) {
+                missing.remove(environment.environmentName());
 
-            if (result.getEnvironments().size() < 1) {
-                log("Unable to lookup environmentId. Skipping Update.");
-
-                return true;
-            }
-            StringBuilder csEnvironmentIds = new StringBuilder();
-            for (ListIterator<EnvironmentDescription> i = result.getEnvironments().listIterator(); i.hasNext(); ) {
-                EnvironmentDescription element = i.next();
-                final String environmentLabel = element.getVersionLabel();
-                if (null != environmentLabel && environmentLabel.equals(getVersionLabel())) {
-                    log("The version to deploy and currently used are the same. Even if you overwrite, AWSEB won't allow you to update." +
-                            "Skipping.");
-                    csEnvironmentIds.append(element.getEnvironmentId());
-                    if (i.hasNext()) {
-                        csEnvironmentIds.append(",");
-                    }
+                // Only when it is done with it: an update to this version may still be running, or failing
+                if (c.getVersionLabel().equals(environment.versionLabel())
+                        && STATUS_READY.equals(environment.statusAsString())
+                        && (!c.getConfig().isCheckHealth() || GREEN_HEALTH.equals(environment.healthAsString()))) {
+                    log("Environment '%s' already runs version '%s'. Skipping it.",
+                            environment.environmentName(), c.getVersionLabel());
                     continue;
                 }
 
-                final String environmentId = element.getEnvironmentId();
-
-                log("Using environmentId '%s'", environmentId);
-                csEnvironmentIds.append(environmentId);
-                if (i.hasNext()) {
-                    csEnvironmentIds.append(",");
-                }
+                log("Using environmentId '%s'", environment.environmentId());
+                environmentIds.add(environment.environmentId());
             }
 
-            setEnvironmentId(csEnvironmentIds.toString());
+            if (!missing.isEmpty()) {
+                throw new AbortException(String.format("Environment(s) not found in application '%s': %s",
+                        c.config.getApplicationName(), String.join(", ", missing)));
+            }
+
+            if (environmentIds.isEmpty()) {
+                log("Nothing to update.");
+
+                return true;
+            }
+
+            c.setEnvironmentId(String.join(",", environmentIds));
+
             return false;
         }
     }
@@ -228,35 +248,29 @@ public class DeployerCommand implements Constants {
     public static class UpdateApplicationVersion extends DeployerCommand {
         @Override
         public boolean perform() {
-            Collection<String> environmentIds = getEnvironmentIds();
+            for (String environmentId : getEnvironmentIds()) {
+                log("Updating environmentId '%s' with Version Label set to '%s'", environmentId, c.getVersionLabel());
 
-            for (String element : environmentIds) {
-                UpdateEnvironmentRequest req = new UpdateEnvironmentRequest().
-                        withEnvironmentId(element).
-                        withVersionLabel(getVersionLabel()).
-                        withDescription(getVersionDescription());
-
-                log("Updating environmentId '%s' with Version Label set to '%s'", element, getVersionLabel());
-                getAwseb().updateEnvironment(req);
+                c.getAwseb().updateEnvironment(r -> r
+                        .environmentId(environmentId)
+                        .versionLabel(c.getVersionLabel())
+                        .description(c.getVersionDescription()));
             }
 
             return false;
         }
-
     }
 
     /**
-     * Waits for the Environment to be Green and Available
+     * Waits for every environment to reach the wanted state, running the wanted version
      */
-    @SuppressFBWarnings({"EQ_DOESNT_OVERRIDE_EQUALS"})
     public static class WaitForEnvironment extends DeployerCommand {
         final WaitFor waitFor;
 
-        boolean versionCheck;
+        boolean versionCheck = true;
 
         WaitForEnvironment(WaitFor waitFor) {
             this.waitFor = waitFor;
-            this.versionCheck = true;
         }
 
         WaitForEnvironment withoutVersionCheck() {
@@ -267,111 +281,88 @@ public class DeployerCommand implements Constants {
 
         @Override
         public boolean perform() throws Exception {
-
-            Collection<String> environmentIds = getEnvironmentIds();
-
-            if (environmentIds.size() < 1) {
-                log("Environment not found. Aborting");
-
-                return true;
+            for (String environmentId : getEnvironmentIds()) {
+                waitFor(environmentId);
             }
 
-            boolean moveOn = false;
+            return false;
+        }
 
-            for (int i = 0; i < environmentIds.size(); i++) {
+        private void waitFor(String environmentId) throws Exception {
+            int maxAttempts = (c.getConfig().getMaxAttempts() != null) ? c.getConfig().getMaxAttempts() : MAX_ATTEMPTS;
 
-                Integer maxAttempts = (getConfig().getMaxAttempts() != null) ? getConfig().getMaxAttempts() : MAX_ATTEMPTS;
+            Instant lastEvent = Instant.now();
 
-                moveOn = false;
+            for (int nAttempt = 1; nAttempt <= maxAttempts; nAttempt++) {
+                if (nAttempt > 1) {
+                    Thread.sleep(TimeUnit.SECONDS.toMillis(getSleepSeconds()));
+                }
 
-                for (int nAttempt = 1; nAttempt <= maxAttempts; nAttempt++) {
+                log("Checking health/status of environmentId %s attempt %d/%d", environmentId, nAttempt, maxAttempts);
 
-                    List<EnvironmentDescription> environments = getAwseb().describeEnvironments(new DescribeEnvironmentsRequest()
-                            .withEnvironmentIds(getEnvironmentIds())
-                            .withIncludeDeleted(false)
-                    ).getEnvironments();
+                lastEvent = logEventsSince(environmentId, lastEvent);
 
-                    String currentEnvironmentId = environments.get(i).getEnvironmentId();
+                List<EnvironmentDescription> found = c.getAwseb().describeEnvironments(r -> r
+                        .environmentIds(environmentId)
+                        .includeDeleted(false)
+                ).environments();
 
-                    EnvironmentDescription environmentDescription = environments.get(i);
+                if (found.isEmpty()) {
+                    throw new AbortException(String.format("Environment w/ environmentId '%s' not found", environmentId));
+                }
 
-                    long lastMessageTimestamp = System.currentTimeMillis();
+                EnvironmentDescription environment = found.get(0);
 
-                    if (moveOn)
-                        break;
+                boolean ready = STATUS_READY.equals(environment.statusAsString());
+                boolean healthy = GREEN_HEALTH.equals(environment.healthAsString());
 
-                    {
-                        final DescribeEventsResult describeEventsResult = getAwseb().describeEvents(
-                                new DescribeEventsRequest()
-                                        .withEnvironmentId(currentEnvironmentId)
-                                        .withStartTime(new Date(lastMessageTimestamp))
-                        );
-
-                        for (EventDescription eventDescription : describeEventsResult.getEvents()) {
-                            log("%s [%s] %s", eventDescription.getEventDate(), eventDescription.getSeverity(), eventDescription.getMessage());
-
-                            lastMessageTimestamp = Math.max(eventDescription.getEventDate().getTime(), lastMessageTimestamp);
-                        }
+                if (versionCheck && !c.getVersionLabel().equals(environment.versionLabel())) {
+                    // Ready on the very first look may just be the update not having started yet
+                    if (ready && nAttempt > 1) {
+                        throw new AbortException(String.format(
+                                "Environment %s is 'Ready' but runs version '%s' instead of '%s': the update did not go through",
+                                environmentId, environment.versionLabel(), c.getVersionLabel()));
                     }
 
-                    int sleepTime = (getConfig().getSleepTime() != null) ? getConfig().getSleepTime() : SLEEP_TIME;
-                    Thread.sleep(TimeUnit.SECONDS.toMillis(sleepTime));
+                    log("Environment reports version '%s', waiting for '%s'", environment.versionLabel(), c.getVersionLabel());
 
-                    log("Checking health/status of environmentId %s attempt %d/%s", currentEnvironmentId, nAttempt,
-                            maxAttempts);
+                    continue;
+                }
 
-                    // Before checking status and readiness, we must check version unless told otherwise
-                    {
-                        final boolean bHasDifferentVersion = !getVersionLabel().equals(getVersionLabel());
+                boolean done = (waitFor == WaitFor.Health || ready) && (waitFor == WaitFor.Status || healthy);
 
-                        if (versionCheck) {
-                            log("Versions reported: (current: %s, underDeployment: %s). Should I move on? %s",
-                                    environmentDescription.getVersionLabel(),
-                                    getVersionLabel(),
-                                    String.valueOf(bHasDifferentVersion));
-                            if (bHasDifferentVersion) {
-                                continue;
-                            }
-                        }
-                    }
+                if (done) {
+                    log("Environment Status is '%s' and Health is '%s'. Moving on.",
+                            environment.statusAsString(), environment.healthAsString());
 
-                    // Check health of the environment
-                    final boolean bHealthyP = GREEN_HEALTH.equals(environmentDescription.getHealth());
-                    final boolean bReadyP = STATUS_READY.equals(environmentDescription.getStatus());
-
-                    if (WaitFor.Health == waitFor) {
-                        if (bHealthyP) {
-                            log("Environment Health is 'Green'. Moving on.");
-
-                            moveOn = true;
-                        }
-                    } else if (WaitFor.Status == waitFor) {
-                        if (bReadyP) {
-                            log("Environment Status is 'Ready'. Moving on.");
-
-                            moveOn = true;
-                        }
-                    } else if (WaitFor.Both == waitFor) {
-                        if (bReadyP && bHealthyP) {
-                            log("Environment Status is 'Ready' and Health is 'Green'. Moving on.");
-
-                            moveOn = true;
-                        }
-                    }
+                    return;
                 }
             }
 
-            if (moveOn) {
-                return false;
-            }
-
-            log("Environment Update timed-out. Aborting.");
-
-            return true;
+            throw new AbortException(String.format("Environment %s update timed-out after %d attempts",
+                    environmentId, maxAttempts));
         }
 
-        protected boolean checkVersionLabel(String deployedVersionLabel) {
-            return getVersionLabel().equals(deployedVersionLabel);
+        private Instant logEventsSince(String environmentId, Instant since) {
+            List<EventDescription> events = new ArrayList<>(c.getAwseb().describeEvents(r -> r
+                    .environmentId(environmentId)
+                    .startTime(since)
+            ).events());
+
+            // Newest first
+            Collections.reverse(events);
+
+            Instant last = since;
+
+            for (EventDescription event : events) {
+                if (event.eventDate().isAfter(since)) {
+                    log("%s [%s] %s", event.eventDate(), event.severityAsString(), event.message());
+
+                    last = event.eventDate();
+                }
+            }
+
+            return last;
         }
     }
 
@@ -383,7 +374,7 @@ public class DeployerCommand implements Constants {
         public boolean perform() {
             log("Deployment marked as 'successful'. Starting post-deployment cleanup.");
 
-            setSuccessfulP(true);
+            c.setSuccessfulP(true);
 
             return false;
         }
@@ -395,96 +386,29 @@ public class DeployerCommand implements Constants {
     public static class AbortPendingUpdates extends DeployerCommand {
         @Override
         public boolean perform() throws Exception {
-            final DescribeEnvironmentsRequest req = new DescribeEnvironmentsRequest().
-                    withApplicationName(c.config.getApplicationName()).
-                    withEnvironmentIds(getEnvironmentIds()).
-                    withIncludeDeleted(false);
+            boolean aborted = false;
 
-            final DescribeEnvironmentsResult result = getAwseb().describeEnvironments(req);
+            for (EnvironmentDescription environment : c.getAwseb().describeEnvironments(r -> r
+                    .environmentIds(getEnvironmentIds())
+                    .includeDeleted(false)
+            ).environments()) {
+                if (STATUS_READY.equals(environment.statusAsString())) {
+                    log("No pending Environment Updates on '%s'. Proceeding.", environment.environmentId());
+                } else if (Boolean.TRUE.equals(environment.abortableOperationInProgress())) {
+                    log("AWS Abortable Environment Update Found on '%s'. Calling abort on AWSEB Service",
+                            environment.environmentId());
 
-            if (result.getEnvironments().size() < 1) {
-                log("Environment w/ environmentId '%s' not found. Aborting.", getEnvironmentId());
+                    c.getAwseb().abortEnvironmentUpdate(r -> r.environmentId(environment.environmentId()));
 
-                return true;
-            }
-
-            // If there are any abortable environment updates set to true.
-            boolean abort = false;
-
-            for (int i = 0; i < result.getEnvironments().size(); i++) {
-                String resultingStatus = result.getEnvironments().get(i).getStatus();
-                boolean abortableP = result.getEnvironments().get(i).getAbortableOperationInProgress();
-                String environmentId = result.getEnvironments().get(i).getEnvironmentId();
-
-                if (!STATUS_READY.equals(resultingStatus)) {
-                    if (abortableP) {
-                        log("AWS Abortable Environment Update Found. Calling abort on AWSEB Service");
-
-                        getAwseb().abortEnvironmentUpdate(new AbortEnvironmentUpdateRequest().withEnvironmentId(environmentId));
-
-                        log("Environment Update Aborted. Proceeding.");
-                        abort = true;
-                    }
-
-                } else {
-                    log("No pending Environment Updates. Proceeding.");
+                    aborted = true;
                 }
             }
 
-            // Call wait for status if found an abortable env update.
-            if (abort) {
-                WaitForEnvironment waitForStatus = new WaitForEnvironment(WaitFor.Status).withoutVersionCheck();
-
-                waitForStatus.setDeployerContext(c);
-
-                return waitForStatus.perform();
+            if (aborted) {
+                log("Environment Update Aborted. Waiting for it to settle.");
             }
-
 
             return false;
-        }
-    }
-
-    public static class VerifyVersion extends DeployerCommand {
-        @Override
-        public boolean release() {
-            final Collection<String> environmentIds = getEnvironmentIds();
-
-            final DescribeEnvironmentsRequest req = new DescribeEnvironmentsRequest().
-                    withApplicationName(c.config.getApplicationName()).
-                    withEnvironmentIds(environmentIds).
-                    withIncludeDeleted(false);
-
-            final Map<String, EnvironmentDescription> environmentMap = new TreeMap<>();
-
-            final DescribeEnvironmentsResult result = getAwseb().describeEnvironments(req);
-
-            for (EnvironmentDescription environment : result.getEnvironments())
-                environmentMap.put(environment.getEnvironmentId(), environment);
-
-            boolean bInvalid = false;
-
-            for (String environmentId : environmentIds) {
-                EnvironmentDescription curEnv = environmentMap.get(environmentId);
-
-                if (null == curEnv) {
-                    log("WARNING: Environment Not found (environmentId=%s)", environmentId);
-
-                    bInvalid = false;
-
-                    continue;
-                }
-
-                if (!curEnv.getVersionLabel().equals(c.versionLabel)) {
-                    log("WARNING: Environment (environmentId='%s') doesn't have matching versionLabels (expected: %s; found: %s)", environmentId, c.getVersionLabel(), curEnv.getVersionLabel());
-
-                    bInvalid = false;
-                } else {
-                    log("VersionLabels are matching for environmentId:'%s' and version:'%s')", environmentId, c.getVersionLabel());
-                }
-            }
-
-            return bInvalid;
         }
     }
 }

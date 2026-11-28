@@ -16,94 +16,89 @@
 
 package br.com.ingenieux.jenkins.plugins.awsebdeployment;
 
-import com.amazonaws.AmazonWebServiceClient;
-import com.amazonaws.ClientConfiguration;
-import com.amazonaws.auth.AWSCredentialsProvider;
-import com.amazonaws.auth.DefaultAWSCredentialsProviderChain;
-import com.amazonaws.services.elasticbeanstalk.AWSElasticBeanstalk;
-import com.amazonaws.services.s3.AmazonS3;
 import com.cloudbees.jenkins.plugins.awscredentials.AmazonWebServicesCredentials;
 import com.cloudbees.plugins.credentials.CredentialsMatchers;
 import com.cloudbees.plugins.credentials.CredentialsProvider;
-import com.cloudbees.plugins.credentials.domains.DomainRequirement;
-import hudson.ProxyConfiguration;
+import hudson.model.Item;
+import hudson.model.Run;
 import hudson.security.ACL;
+import hudson.util.Secret;
 import jenkins.model.Jenkins;
-import org.apache.commons.lang.reflect.ConstructorUtils;
-import org.apache.commons.lang.reflect.FieldUtils;
+import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.awscore.client.builder.AwsClientBuilder;
+import software.amazon.awssdk.awscore.client.builder.AwsSyncClientBuilder;
+import software.amazon.awssdk.core.client.config.SdkAdvancedClientOption;
+import software.amazon.awssdk.http.apache.ApacheHttpClient;
+import software.amazon.awssdk.http.apache.ProxyConfiguration;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.elasticbeanstalk.ElasticBeanstalkClient;
+import software.amazon.awssdk.services.s3.S3Client;
 
 import javax.security.auth.login.CredentialNotFoundException;
-import java.lang.reflect.InvocationTargetException;
 import java.net.URI;
 import java.util.Collections;
-import java.util.List;
+import java.util.Locale;
 
-import static org.apache.commons.lang.StringUtils.defaultString;
-import static org.apache.commons.lang.StringUtils.isNotBlank;
+import static org.apache.commons.lang3.StringUtils.isNotBlank;
 
-public class AWSClientFactory implements Constants {
+/**
+ * Builds the AWS clients. Endpoints, partitions and signing all come from the region.
+ */
+public final class AWSClientFactory {
 
-    private AWSCredentialsProvider provider;
+    private final AwsCredentialsProvider provider;
 
-    private ClientConfiguration clientConfiguration;
+    private final Region region;
 
-    private String region;
-
-    private AWSClientFactory(AWSCredentialsProvider provider, ClientConfiguration clientConfiguration,
-                             String region) {
+    private AWSClientFactory(AwsCredentialsProvider provider, Region region) {
         this.provider = provider;
-        this.clientConfiguration = clientConfiguration;
-        this.region = region.toLowerCase();
+        this.region = region;
     }
 
-    private static AWSClientFactory getClientFactory(AWSCredentialsProvider provider,
-                                                     String awsRegion) {
-        ClientConfiguration clientConfig = new ClientConfiguration();
-
-        Jenkins jenkins = Jenkins.get();
-
-        if (jenkins.proxy != null) {
-            ProxyConfiguration proxyConfig = jenkins.proxy;
-            clientConfig.setProxyHost(proxyConfig.name);
-            clientConfig.setProxyPort(proxyConfig.port);
-            if (proxyConfig.getUserName() != null) {
-                clientConfig.setProxyUsername(proxyConfig.getUserName());
-                clientConfig.setProxyPassword(proxyConfig.getPassword());
-            }
-        }
-
-        clientConfig.setUserAgentPrefix("ingenieux CloudButler/" + Utils.getVersion());
-
-        return new AWSClientFactory(provider, clientConfig, awsRegion);
+    /**
+     * Builds a factory from already-resolved credentials. This is the only entry point that is safe to
+     * call on an agent: it never looks anything up in Jenkins.
+     *
+     * @param provider  credentials to use, or null for the default AWS provider chain of the current JVM
+     * @param awsRegion region
+     * @return factory
+     */
+    public static AWSClientFactory getClientFactory(AwsCredentialsProvider provider, String awsRegion) {
+        return new AWSClientFactory(
+                provider != null ? provider : DefaultCredentialsProvider.create(),
+                Region.of(awsRegion.trim().toLowerCase(Locale.ROOT)));
     }
 
-    public static AWSClientFactory getClientFactory(String credentialsId, String awsRegion)
+    /**
+     * Controller-only: builds a factory for the form validation buttons, resolving the credential in the
+     * context of the job being configured.
+     */
+    public static AWSClientFactory getClientFactory(String credentialsId, String awsRegion, Item context)
             throws CredentialNotFoundException {
-        AWSCredentialsProvider provider = new DefaultAWSCredentialsProviderChain();
+        AwsCredentialsProvider provider = null;
 
         if (isNotBlank(credentialsId)) {
-            provider = lookupNamedCredential(credentialsId);
+            provider = StaticCredentialsProvider.create(
+                    lookupNamedCredential(credentialsId, context).resolveCredentials());
         }
 
         return getClientFactory(provider, awsRegion);
     }
 
-    private static AmazonWebServicesCredentials lookupNamedCredential(String credentialsId)
+    /**
+     * Controller-only: looks up a credential visible from the given item (or globally when null)
+     */
+    public static AmazonWebServicesCredentials lookupNamedCredential(String credentialsId, Item context)
             throws CredentialNotFoundException {
-        final Jenkins jenkins = Jenkins.getInstanceOrNull();
-
-        if (jenkins == null)
-            throw new RuntimeException("Missing Jenkins Instance");
-
-        List<AmazonWebServicesCredentials> credentialList =
-                CredentialsProvider.lookupCredentials(
-                        AmazonWebServicesCredentials.class, jenkins, ACL.SYSTEM,
-                        Collections.<DomainRequirement>emptyList());
-
-        AmazonWebServicesCredentials cred =
-                CredentialsMatchers.firstOrNull(credentialList,
-                        CredentialsMatchers.allOf(
-                                CredentialsMatchers.withId(credentialsId)));
+        AmazonWebServicesCredentials cred = CredentialsMatchers.firstOrNull(
+                context != null
+                        ? CredentialsProvider.lookupCredentialsInItem(
+                                AmazonWebServicesCredentials.class, context, ACL.SYSTEM2, Collections.emptyList())
+                        : CredentialsProvider.lookupCredentialsInItemGroup(
+                                AmazonWebServicesCredentials.class, Jenkins.get(), ACL.SYSTEM2, Collections.emptyList()),
+                CredentialsMatchers.withId(credentialsId));
 
         if (cred == null) {
             throw new CredentialNotFoundException(credentialsId);
@@ -111,88 +106,55 @@ public class AWSClientFactory implements Constants {
         return cred;
     }
 
-    @SuppressWarnings({"unchecked", "deprecation"})
-    public <T> T getService(Class<T> serviceClazz)
-            throws NoSuchMethodException, IllegalAccessException,
-            InvocationTargetException, InstantiationException {
+    /**
+     * Controller-only: looks up a credential for a build (folder-scoped credentials included), recording
+     * its usage
+     */
+    public static AmazonWebServicesCredentials lookupNamedCredential(String credentialsId, Run<?, ?> run)
+            throws CredentialNotFoundException {
+        AmazonWebServicesCredentials cred =
+                CredentialsProvider.findCredentialById(credentialsId, AmazonWebServicesCredentials.class, run);
 
-        Class<?> paramTypes[] = new Class<?>[]{AWSCredentialsProvider.class, ClientConfiguration.class};
-
-        ClientConfiguration newClientConfiguration = new ClientConfiguration(this.clientConfiguration);
-
-        if (AmazonS3.class.isAssignableFrom(serviceClazz)) {
-            newClientConfiguration = newClientConfiguration.withSignerOverride("AWSS3V4SignerType");
-        } else {
-            newClientConfiguration = newClientConfiguration.withSignerOverride(null);
+        if (cred == null) {
+            throw new CredentialNotFoundException(credentialsId);
         }
-
-        Object params[] = new Object[]{provider, newClientConfiguration};
-
-        T resultObj = (T) ConstructorUtils.invokeConstructor(serviceClazz, params, paramTypes);
-
-        if (DEFAULT_REGION.equals(defaultString(region, DEFAULT_REGION))) {
-            return resultObj;
-        } else {
-            for (ServiceEndpointFormatter formatter : ServiceEndpointFormatter.values()) {
-                if (formatter.matches(resultObj)) {
-                    ((AmazonWebServiceClient) resultObj).setEndpoint(getEndpointFor(formatter));
-                    break;
-                }
-            }
-        }
-
-        return resultObj;
+        return cred;
     }
 
-    private String getEndpointFor(ServiceEndpointFormatter formatter) {
-        String endpointStr = String.format(formatter.serviceMask, region);
-
-        // Extra Handling for CN* Region
-        if (region.startsWith("cn-")) {
-            endpointStr += ".cn";
-
-            // I HATE KLUDGES
-            if (endpointStr.matches("s3-cn-\\p{Alpha}+-\\d.amazonaws.com.cn")) {
-                endpointStr = endpointStr.replaceFirst("s3-cn-", "s3.cn-");
-            }
-        }
-
-        // Extra Handling for AF* Region
-        if (region.startsWith("af-")) {
-            if (endpointStr.matches("s3-af-\\p{Alpha}+-\\d.amazonaws.com")) {
-                endpointStr = endpointStr.replaceFirst("s3-af-", "s3.af-");
-            }
-        }
-
-
-        return endpointStr;
+    public S3Client s3() {
+        return build(S3Client.builder());
     }
 
-    <T extends AmazonWebServiceClient> String getEndpointFor(T client) {
-        try {
-            URI endpointUri = (URI) FieldUtils.readField(client, "endpoint", true);
-
-            return endpointUri.toASCIIString();
-        } catch (Exception e) {
-            return null;
-        }
+    public ElasticBeanstalkClient elasticBeanstalk() {
+        return build(ElasticBeanstalkClient.builder());
     }
 
-    private enum ServiceEndpointFormatter {
-        ELASTICBEANSTALK(AWSElasticBeanstalk.class, "elasticbeanstalk.%s.amazonaws.com"),
-        S3(AmazonS3.class, "s3-%s.amazonaws.com");
+    private <B extends AwsClientBuilder<B, C> & AwsSyncClientBuilder<B, C>, C> C build(B builder) {
+        builder.region(region)
+                .credentialsProvider(provider)
+                .overrideConfiguration(o -> o.putAdvancedOption(
+                        SdkAdvancedClientOption.USER_AGENT_PREFIX, "ingenieux CloudButler/" + Utils.getVersion()));
 
-        final Class<?> serviceClass;
+        // Null on agents: the controller proxy only applies when running on the controller. Without it
+        // the SDK still honours the JVM proxy system properties.
+        Jenkins jenkins = Jenkins.getInstanceOrNull();
 
-        final String serviceMask;
-
-        ServiceEndpointFormatter(Class<?> serviceClass, String serviceMask) {
-            this.serviceClass = serviceClass;
-            this.serviceMask = serviceMask;
+        if (jenkins != null && jenkins.proxy != null) {
+            builder.httpClientBuilder(ApacheHttpClient.builder().proxyConfiguration(proxyConfiguration(jenkins.proxy)));
         }
 
-        public boolean matches(Object obj) {
-            return serviceClass.isAssignableFrom(obj.getClass());
+        return builder.build();
+    }
+
+    static ProxyConfiguration proxyConfiguration(hudson.ProxyConfiguration jenkinsProxy) {
+        ProxyConfiguration.Builder proxy = ProxyConfiguration.builder()
+                .endpoint(URI.create("http://" + jenkinsProxy.name + ":" + jenkinsProxy.port));
+
+        if (jenkinsProxy.getUserName() != null) {
+            proxy.username(jenkinsProxy.getUserName())
+                    .password(Secret.toString(jenkinsProxy.getSecretPassword()));
         }
+
+        return proxy.build();
     }
 }
